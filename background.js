@@ -18,6 +18,12 @@
 let cachedSid      = null;
 let cachedApiPaths = null;
 let cachedConnection = null;
+/** File Station's own sign-in — see withFolderSession. */
+let cachedFolderSid = null;
+/** DSM turned that sign-in down, so the one for the downloads is used instead. */
+let folderLoginRefused = false;
+/** Tasks unpacked since DSM listed them as failed: `{ connection, tasks: { id: created } }`. */
+let extractedTasks = null;
 
 /**
  * Ids of tasks seen running during the current watch. Kept so the closing
@@ -55,9 +61,11 @@ let cachedConnectFailure = null;
 // can await it before touching cachedSid / cachedApiPaths, preventing a race
 // between the async read and the first incoming event that wakes the script.
 const stateReady = browser.storage.session
-  .get({ sid: null, apiPaths: null, sessionConnection: null, watchedIds: [], pollFailures: 0, sessionUsed: null, lastConnect: null })
-  .then(async ({ sid, apiPaths, sessionConnection, watchedIds: stored, pollFailures: failures, sessionUsed: used, lastConnect }) => {
+  .get({ sid: null, folderSid: null, folderLoginRefused: false, apiPaths: null, sessionConnection: null, watchedIds: [], pollFailures: 0, sessionUsed: null, lastConnect: null })
+  .then(async ({ sid, folderSid, folderLoginRefused: refused, apiPaths, sessionConnection, watchedIds: stored, pollFailures: failures, sessionUsed: used, lastConnect }) => {
     cachedConnectFailure = lastConnect;
+    cachedFolderSid = folderSid;
+    folderLoginRefused = refused === true;
     if (sid) {
       cachedSid = sid;
       cachedConnection = sessionConnection ?? connectionSettings(await getSettings());
@@ -66,6 +74,7 @@ const stateReady = browser.storage.session
     if (Array.isArray(stored) && stored.length) watchedIds = new Set(stored);
     if (Number.isInteger(failures) && failures > 0) pollFailures = failures;
     if (typeof used?.sid === 'string' && Number.isFinite(used.at)) sessionUsed = sessionUsedStored = used;
+    ({ extractedTasks } = await browser.storage.local.get({ extractedTasks: null }));
   });
 
 // ---------------------------------------------------------------------------
@@ -133,10 +142,12 @@ function notifyAlways(title, message) {
 /** Localized string by key, with optional $1/$2 substitutions. */
 const msg = (key, ...subs) => browser.i18n.getMessage(key, subs) || key;
 
-// Codes 100–107 are shared by every SYNO.* WebAPI endpoint; 400+ are specific
+// Codes 100–150 are shared by every SYNO.* WebAPI endpoint; 400+ are specific
 // to the endpoint, so each family gets its own locale key prefix.
-const COMMON_CODES = new Set([100, 101, 102, 103, 104, 105, 106, 107]);
-const AUTH_CODES = new Set([400, 401, 402, 403, 404]);
+const COMMON_CODES = new Set([100, 101, 102, 103, 104, 105, 106, 107, 109, 119, 150]);
+/** Synology words all of these the same: unstable network or busy system. */
+const BUSY_CODES = new Set([109, 110, 111, 117, 118]);
+const AUTH_CODES = new Set([400, 401, 402, 403, 404, 406, 407, 408, 409, 410]);
 const TASK_CODES = new Set([400, 401, 402, 403, 404, 405, 406, 407, 408]);
 
 const AUTH_ERRORS = { prefix: 'errAuth', codes: AUTH_CODES };
@@ -159,13 +170,14 @@ const isConfigError = (code) => CONFIG_ERROR_CODES.has(code);
 /**
  * Turn a Synology API error code into a sentence the user can act on.
  * `family` says which endpoint answered — the same number means different
- * things per endpoint, while 100–107 are shared by all of them.
+ * things per endpoint, while 100–150 are shared by all of them.
  */
 function describeError(family, code) {
   if (typeof code !== 'number') return `${msg('errorPrefix')} ${code}`;
 
   let key = null;
-  if (COMMON_CODES.has(code)) key = `err${code}`;
+  if (BUSY_CODES.has(code)) key = 'err109';
+  else if (COMMON_CODES.has(code)) key = `err${code}`;
   else if (family.codes.has(code)) key = `${family.prefix}${code}`;
 
   if (!key) return msg('errUnknownCode', String(code));
@@ -181,6 +193,8 @@ function describeError(family, code) {
  * the user looking at an empty field.
  */
 async function describeTaskError(code, destination) {
+  // "The requested API does not exist" — on a NAS that has just signed us in.
+  if (code === 102) return msg('errWithCode', msg('errNoDownloadStation'), '102');
   if (code === 403) {
     // What the call actually sent, handed down from the create itself.
     //
@@ -468,12 +482,6 @@ function noteRequestStart(details) {
   if (!ourRequest(details)) return;
   // An id that is not given is no id at all. Binding an attempt to `undefined`
   // would mark it identified and so deaf to the address-based claim as well,
-  // which is worse than never having been identified in the first place.
-  // An id that is not given is no id at all. Binding an attempt to `undefined`
-  // would mark it identified and so deaf to the address-based claim as well,
-  // which is worse than never having been identified in the first place.
-  // An id that is not given is no id at all. Binding an attempt to `undefined`
-  // would mark it identified and so deaf to the address-based claim as well,
   // while the reason it waits for is filed under an id it never learnt.
   if (details.requestId === undefined || details.requestId === null) return;
   const address = addressOf(details.url);
@@ -748,25 +756,6 @@ async function certificateRefusal(input, attempt) {
 }
 
 /**
- * One request, with "did not answer" told apart from "answered no".
- * fetch itself only rejects when nothing came back at all: refused connection,
- * DNS failure, TLS handshake gone wrong, or our own timeout.
- */
-/**
- * Keep the address in flight until the body has been read.
- *
- * fetch settles as soon as the headers are in — the body is still arriving,
- * and the security layer can refuse it after that. Releasing at that point
- * left the address free, so the next request to the same endpoint started
- * uncontended and adopted the refusal belonging to the earlier one, losing its
- * own retries in the bargain. Held until the first read either way, so the
- * newcomer is marked contended and claims nothing.
- *
- * The refusal that arrives during a body is still not classified — by then the
- * catch in fetchOnce is long past, and it surfaces at the caller's read as it
- * always has. It is recorded, claimed by nobody, and ages out.
- */
-/**
  * Read a body nobody wants, so its address stays occupied until it has
  * genuinely finished.
  *
@@ -784,6 +773,20 @@ function releaseAfterBody(resp, release) {
     .finally(release);
 }
 
+/**
+ * Keep the address in flight until the body has been read.
+ *
+ * fetch settles as soon as the headers are in — the body is still arriving,
+ * and the security layer can refuse it after that. Releasing at that point
+ * left the address free, so the next request to the same endpoint started
+ * uncontended and adopted the refusal belonging to the earlier one, losing its
+ * own retries in the bargain. Held until the first read either way, so the
+ * newcomer is marked contended and claims nothing.
+ *
+ * The refusal that arrives during a body is still not classified — by then the
+ * catch in fetchOnce is long past, and it surfaces at the caller's read as it
+ * always has. It is recorded, claimed by nobody, and ages out.
+ */
 function holdUntilRead(resp, release) {
   let released = false;
   const done = () => {
@@ -825,12 +828,50 @@ async function requireNasPermission(input) {
   throw error;
 }
 
+/**
+ * A setup problem: something answers at this address, but not DSM where it is
+ * expected. No repeat can cure it, and it stops every download — so, like a
+ * refused sign-in, it is reported even with notifications switched off.
+ */
+function wrongAddress(message) {
+  return Object.assign(new Error(message), { wrongAddress: true });
+}
+
+/**
+ * What a failed read of DSM's own API means for the address it was sent to.
+ *
+ * A router's or another program's web page used to surface as the JSON parser's
+ * complaint about its first character, or as a bare "HTTP 404". Neither says
+ * the one thing worth checking: protocol, address and port.
+ */
+function explainAnswer(err, url) {
+  const refused = err?.httpStatus >= 400 && err.httpStatus < 500;
+  if (!refused && err?.name !== 'SyntaxError') return err;
+  return wrongAddress(msg('errNotDsm', originOf(url)) + (refused ? ` (${err.message})` : ''));
+}
+
+/**
+ * The same question for Download Station's own address on a NAS that has signed
+ * us in: DSM is there, so a missing page means the package is not running.
+ */
+function explainTaskAnswer(err) {
+  if (err?.httpStatus !== 404 && err?.name !== 'SyntaxError') return err;
+  return Object.assign(new Error(msg('errNoDownloadStation')), err);
+}
+
+/**
+ * One request, with "did not answer" told apart from "answered no".
+ * fetch itself only rejects when nothing came back at all: refused connection,
+ * DNS failure, TLS handshake gone wrong, or our own timeout.
+ */
 async function fetchOnce(input, init, timeoutMs = REQUEST_TIMEOUT_MS,
-  { holdBody = true, epoch = sessionEpoch } = {}) {
+  { holdBody = true, epoch = sessionEpoch, signal } = {}) {
+  signal?.throwIfAborted();
   checkSessionEpoch(epoch);
   // Outside the transport catch: no grant is neither an unreachable NAS nor
   // uncertain delivery, and retrying cannot supply the user's permission.
   await requireNasPermission(input);
+  signal?.throwIfAborted();
   checkSessionEpoch(epoch);
   // Before the request, so the browser's own reason for refusing it is caught.
   watchTransportErrors(input);
@@ -857,11 +898,18 @@ async function fetchOnce(input, init, timeoutMs = REQUEST_TIMEOUT_MS,
       // answering in its place, could have those re-sent to an address of its
       // choosing. Refusing afterwards would be too late: the body has gone.
       // `redirect` sits after the spread so no caller can soften it.
+      //
+      // 'manual' stops at the redirect just as 'error' does, but says that
+      // there was one. 'error' looked exactly like a NAS that is not there, and
+      // was tried again for half a minute.
       resp = await fetch(input, {
-        ...init, redirect: 'error', signal: AbortSignal.timeout(timeoutMs),
+        ...init, redirect: 'manual', signal: signal
+          ? AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]) : AbortSignal.timeout(timeoutMs),
       });
       connectionResult = noteConnectionResult(input, epoch);
     } catch {
+      // Cancelling a read is deliberate, not a certificate or NAS failure.
+      signal?.throwIfAborted();
       connectionResult = noteConnectionResult(input, epoch);
       const refusal = await certificateRefusal(input, attempt);
       // Kept where the popup can show it in full, and kept after this attempt
@@ -901,8 +949,15 @@ async function fetchOnce(input, init, timeoutMs = REQUEST_TIMEOUT_MS,
     // with. Its status is beside the point here: a 401 is the NAS talking, and
     // nothing reaches the NAS through a handshake that failed.
     await forgetConnectionProblem(input, epoch, connectionResult);
+    if (resp.type === 'opaqueredirect') {
+      // Where it leads is not disclosed. From HTTP it is nearly always DSM's own
+      // "redirect HTTP to HTTPS", so that is what the message says to try.
+      const { protocol, origin } = new URL(input);
+      throw wrongAddress(msg(protocol === 'http:' ? 'errRedirectHttps' : 'errRedirect', origin));
+    }
     if (!resp.ok) {
       const err = new Error(`HTTP ${resp.status}`);
+      err.httpStatus = resp.status;
       // A NAS that is still starting its services answers 502/503 for a while.
       if (resp.status >= 500) {
         err.nasUnreachable = true;
@@ -945,13 +1000,14 @@ async function fetchOnce(input, init, timeoutMs = REQUEST_TIMEOUT_MS,
  * cannot prove that a create was not already processed by the NAS.
  */
 async function apiFetch(input, init,
-  { repeatable = true, timeout, deadline, epoch = sessionEpoch, delivery } = {}) {
+  { repeatable = true, timeout, deadline, epoch = sessionEpoch, delivery, signal } = {}) {
   // Every attempt belongs to the connection this call started on. Leaving the
   // default to fetchOnce would adopt a new epoch after a settings change while
   // still retrying the old URL and session id.
   const perAttempt = timeout ?? (repeatable ? REQUEST_TIMEOUT_MS : WRITE_TIMEOUT_MS);
   let deliveryUnknown = delivery?.unknown === true;
   for (let attempt = 1; ; attempt++) {
+    signal?.throwIfAborted();
     // A caller working to a deadline of its own gets what is left of it and no
     // more. Without this the retries below ran their full course inside a
     // caller that had far less time to give — four attempts and three
@@ -968,7 +1024,7 @@ async function apiFetch(input, init,
       throw err;
     }
     try {
-      return await fetchOnce(input, init, left, { epoch });
+      return await fetchOnce(input, init, left, { epoch, signal });
     } catch (err) {
       // A later refusal only answers its own attempt. Even HTTP 403 cannot
       // settle an earlier pause/delete whose answer was lost.
@@ -1027,12 +1083,15 @@ const VERSION_CEILING = {
 };
 
 /** Pick the newest version both sides support, within what we understand. */
-function pickVersion(apiInfo, ceiling, fallback) {
-  const max = apiInfo?.maxVersion;
-  const min = apiInfo?.minVersion ?? 1;
-  if (typeof max !== 'number') return fallback;
-  // Never drop below what the NAS still accepts, never exceed what we know.
-  return Math.max(min, Math.min(max, ceiling));
+function pickVersion(apiInfo, ceiling, fallback, minimum = 1) {
+  if (!apiInfo) return fallback;
+  const max = Number(apiInfo.maxVersion ?? fallback);
+  const min = Number(apiInfo.minVersion ?? 1);
+  if (!Number.isSafeInteger(min) || !Number.isSafeInteger(max) || min < 1
+      || max < min || min > ceiling || max < minimum) {
+    throw Object.assign(new Error(msg('apiVersionUnsupported')), { apiIncompatible: true });
+  }
+  return Math.min(max, ceiling);
 }
 
 /**
@@ -1078,9 +1137,9 @@ async function discoverApiPaths(protocol, host, port) {
 
     const discovered = {
       authPath:    authInfo?.path ?? fallback.authPath,
-      authVersion: pickVersion(authInfo, VERSION_CEILING.auth, fallback.authVersion),
+      authVersion: pickVersion(authInfo, VERSION_CEILING.auth, fallback.authVersion, 2),
       taskPath:    taskInfo?.path ?? fallback.taskPath,
-      taskVersion: pickVersion(taskInfo, VERSION_CEILING.task, fallback.taskVersion),
+      taskVersion: pickVersion(taskInfo, VERSION_CEILING.task, fallback.taskVersion, 3),
     };
     if (epoch === sessionEpoch) {
       cachedApiPaths = discovered;
@@ -1089,8 +1148,10 @@ async function discoverApiPaths(protocol, host, port) {
     return discovered;
   } catch (err) {
     // Neither a refused certificate nor missing website access can be fixed
-    // by trying another API path at the same address.
-    if (err?.certificateError || err?.permissionMissing) throw err;
+    // by trying another API path at the same address, and a redirect answers
+    // every path there alike.
+    if (err?.certificateError || err?.permissionMissing || err?.apiIncompatible
+        || err?.wrongAddress) throw err;
     return fallback;
   }
 }
@@ -1106,6 +1167,10 @@ const OTP_WRONG_CODE    = 404;
 /** Shown in DSM's trusted-devices list once a device token is issued. */
 const DEVICE_NAME = 'Firefox - Download Station Manager';
 
+/** The DSM application each sign-in is for. */
+const DOWNLOAD_SESSION = 'DownloadStation';
+const FOLDER_SESSION   = 'FileStation';
+
 /**
  * Log in and return the session ID and optional device token. The caller
  * commits both only if the connection is still current.
@@ -1118,7 +1183,8 @@ const DEVICE_NAME = 'Firefox - Download Station Manager';
  * Throws on failure. A 403 carries `otpRequired` so callers can tell "needs a
  * code" apart from "wrong credentials".
  */
-async function login(settings, otpCode, knownApis, { deadline, epoch = sessionEpoch } = {}) {
+async function login(settings, otpCode, knownApis,
+  { deadline, epoch = sessionEpoch, session = DOWNLOAD_SESSION } = {}) {
   const { protocol, host, port, username, password } = settings;
   if (!isConfigured(settings)) {
     throw new Error(msg('setupRequired'));
@@ -1143,7 +1209,7 @@ async function login(settings, otpCode, knownApis, { deadline, epoch = sessionEp
     method:   'login',
     account:  username,
     passwd:   password,
-    session:  'DownloadStation',
+    session,
     format:   'sid',
   });
 
@@ -1165,9 +1231,16 @@ async function login(settings, otpCode, knownApis, { deadline, epoch = sessionEp
   // spends it a second time — DSM answers "wrong code", and that is what got
   // kept as the reason. A password or a device token can be offered as often
   // as it takes, which is what a sleeping NAS relies on; see wakeNas.
-  const resp = await apiFetch(`${base}/${apis.authPath}`, { method: 'POST', body: params },
-    { deadline, repeatable: !otpCode, epoch });
-  const json = await resp.json();
+  let json;
+  try {
+    const resp = await apiFetch(`${base}/${apis.authPath}`, { method: 'POST', body: params },
+      { deadline, repeatable: !otpCode, epoch });
+    json = await resp.json();
+  } catch (err) {
+    throw explainAnswer(err, base);
+  }
+  // Valid JSON, but from some other service.
+  if (typeof json?.success !== 'boolean') throw wrongAddress(msg('errNotDsm', originOf(base)));
 
   if (!json.success) {
     const code = json.error?.code;
@@ -1302,7 +1375,8 @@ async function taskActionEpoch(expected) {
 function acceptLogin(result, settings, apis, epoch) {
   return queueSettingsWrite(async () => {
     if (epoch !== sessionEpoch) {
-      await logoutSession(result.sid, settings, apis);
+      // Not waited for — see updateSettings.
+      logoutSession(result.sid, settings, apis);
       checkSessionEpoch(epoch);
     }
     cachedSid = result.sid;
@@ -1320,7 +1394,12 @@ function acceptLogin(result, settings, apis, epoch) {
     // settings changed, so the connection alone could not tell them apart — it
     // takes an attempt to. See readConnectionVersion.
     await bumpConnectionVersion();
-    if (result.deviceToken) await browser.storage.local.set({ deviceToken: result.deviceToken });
+    if (result.deviceToken) {
+      await browser.storage.local.set({ deviceToken: result.deviceToken });
+      // What File Station's sign-in may have been missing — see withFolderSession.
+      folderLoginRefused = false;
+      await browser.storage.session.remove('folderLoginRefused');
+    }
     return cachedSid;
   });
 }
@@ -1389,6 +1468,11 @@ function clearSession() {
   return browser.storage.session.remove(['sid', 'sessionConnection']);
 }
 
+function clearFolderSession() {
+  cachedFolderSid = null;
+  return browser.storage.session.remove('folderSid');
+}
+
 /**
  * Hand the session back to the NAS instead of leaving it to time out.
  * Best effort: if it fails the session is lost to us either way, and there
@@ -1413,16 +1497,21 @@ async function apiLogout({ epoch = null, signIns = null } = {}) {
   if (signIns !== null && signIns !== signInsAccepted) return;
   const sid = cachedSid;
   if (!sid) return;
+  const folderSid = cachedFolderSid;
   const connection = cachedConnection;
   const apis = cachedApiPaths;
-  // No await between reading the id and taking it out of circulation.
+  // No await between reading the ids and taking them out of circulation.
   const dropped = clearSession();
+  const folderDropped = clearFolderSession();
   const settings = connection ?? connectionSettings(await getSettings());
   await dropped;
+  await folderDropped;
+  const folderLogout = logoutSession(folderSid, settings, apis, FOLDER_SESSION);
   await logoutSession(sid, settings, apis);
+  await folderLogout;
 }
 
-async function logoutSession(sid, settings, apis) {
+async function logoutSession(sid, settings, apis, session = DOWNLOAD_SESSION) {
   if (!sid) return;
   try {
     const base = buildBaseUrl(settings.protocol, settings.host, settings.port);
@@ -1441,7 +1530,7 @@ async function logoutSession(sid, settings, apis) {
         api:     'SYNO.API.Auth',
         version: String(apis?.authVersion ?? 3),
         method:  'logout',
-        session: 'DownloadStation',
+        session,
         _sid:    sid,
       }),
     }, REQUEST_TIMEOUT_MS, { holdBody: false });
@@ -1490,16 +1579,19 @@ async function clearAll() {
   cachedApiPaths = null;
   cachedConnection = null;
   cachedConnectFailure = null;
+  cachedFolderSid = null;
+  folderLoginRefused = false;
   // Anything still logging in was aimed at the old NAS — disown it.
   sessionEpoch++;
   loginInFlight = null;
+  folderLoginInFlight = null;
   // The same change, in the one form a popup can still check minutes later.
   await bumpConnectionVersion();
   // Badge is intentionally NOT cleared here — active downloads may still be
   // running on the NAS. Only updateBadge() clears it when count reaches 0.
   // A kept sign-in failure belonged to the connection being left behind: it is
   // no longer true of the one configured now, in either direction.
-  return browser.storage.session.remove(['sid', 'apiPaths', 'sessionConnection', 'lastConnect']);
+  return browser.storage.session.remove(['sid', 'folderSid', 'folderLoginRefused', 'apiPaths', 'sessionConnection', 'lastConnect']);
 }
 
 // Draft operations have their own queue: typing must not wait for NAS logout.
@@ -1534,6 +1626,7 @@ function updateDestinationDraft({ operation, draft, revision }) {
     if (operation === 'read') return { ok: true, revision: current };
     if (operation === 'write') {
       await browser.storage.session.set({ destDraft: draft, destDraftRevision: current + 1 });
+      return { ok: true, revision: current + 1 };
     } else if (current === revision) {
       await browser.storage.session.remove('destDraft');
       await browser.storage.session.set({ destDraftRevision: current + 1 });
@@ -1544,11 +1637,39 @@ function updateDestinationDraft({ operation, draft, revision }) {
   return run;
 }
 
+// The folder for one submission belongs to that submission. A late successful
+// add may retire its own selection after the popup closes, but must leave a
+// newer choice in another view untouched.
+let addDestinationDraftWrites = Promise.resolve();
+
+function updateAddDestinationDraft({ operation, draft, revision, connection }) {
+  const run = addDestinationDraftWrites.then(async () => {
+    const stored = await browser.storage.session.get({
+      addDestinationDraft: null, addDestinationDraftRevision: 0,
+    });
+    const current = stored.addDestinationDraftRevision;
+    if (operation === 'read') return { ok: true, revision: current, draft: stored.addDestinationDraft };
+    if (operation === 'write') {
+      await browser.storage.session.set({ addDestinationDraft: draft, addDestinationDraftRevision: current + 1 });
+      return { ok: true, revision: current + 1 };
+    }
+    if (current === revision && (connection === undefined || stored.addDestinationDraft?.connection === connection)) {
+      await browser.storage.session.remove('addDestinationDraft');
+      await browser.storage.session.set({ addDestinationDraftRevision: current + 1 });
+      return { ok: true, revision: current + 1, cleared: true };
+    }
+    return { ok: true, revision: current, cleared: false };
+  });
+  addDestinationDraftWrites = run.catch(() => {});
+  return run;
+}
+
 // A later magnet choice or reset retires errors from an earlier queued save.
 let magnetPreferenceGeneration = 0;
 
 /** Apply a connection change while its previous endpoint is still known. */
-function updateSettings({ connection, options = {}, signOut = false, reset = false, draftRevision, destDraftRevision }) {
+function updateSettings({ connection, options = {}, signOut = false, reset = false,
+  draftRevision, destDraftRevision, addDestinationDraftRevision, destinationConnection }) {
   const magnetGeneration = reset || Object.hasOwn(options, 'autoCaptureMagnets')
     ? ++magnetPreferenceGeneration : null;
   // The popup can close while the old NAS is signing out. Capture ownership
@@ -1566,9 +1687,20 @@ function updateSettings({ connection, options = {}, signOut = false, reset = fal
       : updateDestinationDraft({ operation: 'read' })
     : null;
   destinationSnapshot?.catch(() => {});
+  const addDestinationSnapshot = reset || signOut || connection
+    ? Number.isSafeInteger(addDestinationDraftRevision) && addDestinationDraftRevision >= 0
+      ? Promise.resolve({ revision: addDestinationDraftRevision })
+      : updateAddDestinationDraft({ operation: 'read' })
+    : null;
+  addDestinationSnapshot?.catch(() => {});
   return queueSettingsWrite(async () => {
     await stateReady;
     const previous = await getSettings();
+    // A folder selected on one NAS must not become the replacement NAS's
+    // default while this write waits behind another view's connection save.
+    if (destinationConnection !== undefined && destinationConnection !== connectionKey(previous)) {
+      return { ok: false, error: { message: msg('connectionFailed') } };
+    }
     const next = reset ? { ...DEFAULTS } : signOut
       ? { ...previous, username: '', password: '' }
       : { ...previous, ...connection };
@@ -1576,6 +1708,7 @@ function updateSettings({ connection, options = {}, signOut = false, reset = fal
 
     if (changed) {
       const oldSid = cachedSid;
+      const oldFolderSid = cachedFolderSid;
       const oldConnection = cachedConnection ?? connectionSettings(previous);
       const oldApis = cachedApiPaths;
       await clearAll();
@@ -1584,6 +1717,7 @@ function updateSettings({ connection, options = {}, signOut = false, reset = fal
       // Counted against the old connection. Left standing, it would also let a
       // poll without a session sign in to the new one — see runPoll.
       setPollFailures(0);
+      if (reset || connectionKey(previous) !== connectionKey(next)) await saveExtracted(null);
       if (reset) await browser.storage.local.clear();
       await browser.storage.local.remove('deviceToken');
       await browser.storage.local.set(connectionSettings(next));
@@ -1591,14 +1725,23 @@ function updateSettings({ connection, options = {}, signOut = false, reset = fal
         const { revision } = await draftSnapshot;
         await updateConnectionDraft({ operation: 'clear', revision });
       }
-      // Retire the old reset state before waiting for the NAS. Input entered
-      // during that network wait is new work and must not be cleared afterwards.
+      // The folder chosen for the pending links belongs to the NAS and the
+      // account. A corrected password changes neither, and dropping the choice
+      // sent those links to the default folder instead.
+      if (addDestinationSnapshot && (reset || connectionKey(previous) !== connectionKey(next))) {
+        const { revision } = await addDestinationSnapshot;
+        await updateAddDestinationDraft({ operation: 'clear', revision });
+      }
       if (reset) {
         const { revision } = await destinationSnapshot;
         await updateDestinationDraft({ operation: 'clear', revision });
         await browser.storage.session.remove(['bulkDraft', 'lastAdd', 'lastTab', 'setupRequired']);
       }
-      await logoutSession(oldSid, oldConnection, oldApis);
+      // Handed back alongside, not first. A NAS that has been switched off
+      // takes eight seconds to say nothing, and until then the new connection
+      // was neither saved nor tested.
+      logoutSession(oldSid, oldConnection, oldApis);
+      logoutSession(oldFolderSid, oldConnection, oldApis, FOLDER_SESSION);
       updateBadge([]);
     }
 
@@ -1728,7 +1871,9 @@ function updateBadge(tasks) {
 /**
  * Codes that are worth one more attempt with a fresh session: 106 timeout,
  * 107 interrupted by a duplicate login, 119 the code DSM documents for an
- * invalid session id — what a cached id turns into after the NAS restarted.
+ * invalid session id — what a cached id turns into after the NAS restarted —
+ * and 150 a session opened from another IP address, which is what is left of it
+ * once this computer has moved from the local network to a VPN.
  *
  * Stale ids matter more now that a keepalive without an answer keeps the
  * session. Clearing it there used to be the only way out of one, and it ended
@@ -1743,7 +1888,7 @@ function updateBadge(tasks) {
  * showing a permission error until the popup is reopened. The retry runs once,
  * and a second 105 is reported as the configuration problem it then is.
  */
-const SESSION_ERROR_CODES = new Set([105, 106, 107, 119]);
+const SESSION_ERROR_CODES = new Set([105, 106, 107, 119, 150]);
 
 /**
  * Hand on a sign-in failure as one that sent no download.
@@ -1774,8 +1919,11 @@ async function nothingSent(signIn) {
  * asked about. Without one, `success` alone answers, which is all a call with
  * nothing inside it to refuse has to go on anyway.
  */
-async function withSession(apiFn, { epoch = sessionEpoch, create = false, deadline,
+async function withSession(askNas, { epoch = sessionEpoch, create = false, deadline,
   verdict = null } = {}) {
+  const apiFn = async (...args) => {
+    try { return await askNas(...args); } catch (err) { throw explainTaskAnswer(err); }
+  };
   await stateReady;
   await settingsWriteQueue;
   checkSessionEpoch(epoch);
@@ -1927,7 +2075,29 @@ function taskActionVerdict(result, ids) {
  * The reason this matters beyond wording: a `success: true` without any `data`
  * array used to mark every single task as failed.
  */
-async function apiBulkTaskAction(method, ids, epoch = sessionEpoch) {
+const pendingTaskActions = new Set();
+
+const taskLockKey = (id, epoch) => JSON.stringify([epoch, String(id)]);
+
+async function withTaskActionLock(ids, epoch, run) {
+  const keys = [...new Set(ids.map(id => taskLockKey(id, epoch)))];
+  if (keys.some(key => pendingTaskActions.has(key))) {
+    return { success: false, busy: true, affected: 0, failed: [], unconfirmed: [],
+      error: { message: msg('taskActionInProgress') } };
+  }
+  for (const key of keys) pendingTaskActions.add(key);
+  try { return await run(); }
+  finally { for (const key of keys) pendingTaskActions.delete(key); }
+}
+
+function apiBulkTaskAction(method, ids, epoch = sessionEpoch, titles) {
+  return withTaskActionLock(ids, epoch, () => performBulkTaskAction(method, ids, epoch, titles));
+}
+
+/** How many names an error line spells out before it only counts the rest. */
+const NAMED_TASKS = 3;
+
+async function performBulkTaskAction(method, ids, epoch, titles = new Map()) {
   if (ids.length === 0) return { success: true, affected: 0, failed: [], unconfirmed: [] };
   // Kept for this whole operation, including transport retries and a renewed
   // session. Only a positive answer for an id settles its earlier lost reply.
@@ -1993,11 +2163,17 @@ async function apiBulkTaskAction(method, ids, epoch = sessionEpoch) {
 
   // One description per code, not per task: a hundred tasks refused for the
   // same reason are one sentence, and phrasing a 403 reads the settings.
-  const texts = new Map();
+  //
+  // DSM's own ids mean nothing to anyone, so the line names the downloads where
+  // the names are known. A single action needs none: it is the card just clicked.
+  const messages = [];
   for (const code of new Set(refusals.map(item => item.code))) {
-    texts.set(code, await describeTaskError(code));
+    const names = refusals.filter(item => item.code === code)
+      .map(item => titles.get(item.id)).filter(Boolean);
+    const more = names.length - NAMED_TASKS;
+    const who = names.slice(0, NAMED_TASKS).join(', ') + (more > 0 ? ` +${more}` : '');
+    messages.push((who ? `${who}: ` : '') + await describeTaskError(code));
   }
-  const messages = refusals.map(item => `${item.id}: ${texts.get(item.code)}`);
   // Not notifyUncertain: the NAS did answer here, just not about these tasks.
   if (unconfirmed.length) messages.push(msg('taskActionUnconfirmed', String(unconfirmed.length)));
 
@@ -2027,6 +2203,10 @@ function mayBeRunning(result) {
 /**
  * Apply a bulk action to whichever tasks currently match `pick`.
  * The id list has to be fetched first — the API has no "all" shorthand.
+ *
+ * A task with an action of its own still running is left out and counted. The
+ * lock refuses a whole list over a single busy id, so one slow pause used to
+ * stop "Pause all" for every other download.
  */
 async function bulkOverTasks(method, pick, connection, epoch) {
   // "Delete all" confirmed while looking at the old NAS's list must not clear
@@ -2037,10 +2217,18 @@ async function bulkOverTasks(method, pick, connection, epoch) {
   const listed = await nothingSent(apiListTasks(epoch));
   if (!listed.success) return { success: false, error: listed.error };
 
-  const ids = (listed.data?.tasks ?? []).filter(pick).map(t => t.id);
+  const picked = (listed.data?.tasks ?? []).filter(pick);
+  const ids = picked.map(t => t.id);
+  const titles = new Map(picked.map(t => [t.id, t.title]));
   if (ids.length === 0) return { success: true, affected: 0, failed: [], unconfirmed: [] };
 
-  return apiBulkTaskAction(method, ids, epoch);
+  const free = ids.filter(id => !pendingTaskActions.has(taskLockKey(id, epoch)));
+  const skipped = ids.length - free.length;
+  if (skipped === 0 || free.length === 0) return apiBulkTaskAction(method, ids, epoch, titles);
+
+  const result = await apiBulkTaskAction(method, free, epoch, titles);
+  return { ...result, success: false, skipped, error: { ...result.error,
+    message: [result.error?.message, msg('taskActionsSkipped', String(skipped))].filter(Boolean).join('\n') } };
 }
 
 /**
@@ -2068,7 +2256,11 @@ async function keepLinkForLater(uri) {
  * that moment used to leave nothing behind; the link now goes back into the
  * popup's list, so the download is one click away once the cause is fixed.
  */
-async function apiRetryTask(id, uri, unzipPassword, { epoch = sessionEpoch, destination = '' } = {}) {
+function apiRetryTask(id, uri, unzipPassword, { epoch = sessionEpoch, destination = '' } = {}) {
+  return withTaskActionLock([id], epoch, () => retryTask(id, uri, unzipPassword, epoch, destination));
+}
+
+async function retryTask(id, uri, unzipPassword, epoch, destination) {
   if (!uri) throw new Error(msg('errTask408'));
   // Ahead of everything, and above all ahead of the delete below. A link the
   // NAS cannot be given unambiguously will not come back as a task, so sending
@@ -2076,6 +2268,15 @@ async function apiRetryTask(id, uri, unzipPassword, { epoch = sessionEpoch, dest
   const unsendable = unsendableUri(uri);
   if (unsendable) {
     return { success: false, deliveryUnknown: false, error: { message: unsendable } };
+  }
+  // The folder for the same reason: one the create would refuse has to be found
+  // out while the original task is still standing. Kept from here on, so a
+  // settings edit during the retry cannot send the replacement elsewhere.
+  let target;
+  try {
+    target = downloadTarget(destination || undefined, await getSettings());
+  } catch (err) {
+    return { success: false, deliveryUnknown: false, error: { message: err.message } };
   }
   // Nothing has been touched yet. The error carries the "delivery unknown" mark
   // of any unanswered request, but here it would be false: nothing was sent.
@@ -2093,7 +2294,7 @@ async function apiRetryTask(id, uri, unzipPassword, { epoch = sessionEpoch, dest
   }
   let removed;
   try {
-    removed = await apiBulkTaskAction('delete', [id], epoch);
+    removed = await performBulkTaskAction('delete', [id], epoch);
   } catch (err) {
     // The delete went out and nothing came back at all. It may well have taken
     // the task with it, and the task held the only copy of this link, so the
@@ -2146,7 +2347,7 @@ async function apiRetryTask(id, uri, unzipPassword, { epoch = sessionEpoch, dest
 
   let outcome, reason, cause = null;
   try {
-    outcome = await apiAddTaskBatch([uri], unzipPassword, epoch, { destination });
+    outcome = await apiAddTaskBatch([uri], unzipPassword, epoch, { destination: target });
     if (outcome.success) return outcome;
     reason = await describeTaskError(outcome.error?.code ?? 'unknown',
       outcome.destinationUsed ?? destination);
@@ -2157,6 +2358,25 @@ async function apiRetryTask(id, uri, unzipPassword, { epoch = sessionEpoch, dest
     // The uncertainty above stands, but it is not all there is to say: where
     // the browser named a cause, that is the one thing the user can act on.
     cause = causeOf(err);
+    if (err.deliveryUnknown) {
+      // Look before offering the link again, as an ordinary add does. The task
+      // being replaced carries the same link and must not be taken for its own
+      // replacement.
+      const match = downloadMatch(target);
+      const others = keys => task => (task.id === id ? [] : keys(task));
+      const { found, answered, refusal, unverified } = await onNas(
+        [match.key(uri)], epoch, others(match.taskKeys), others(match.uncertainTaskKeys));
+      if (found.size > 0) return { success: true, deliveryUnknown: false };
+      if (answered && unverified.size === 0) {
+        outcome.deliveryUnknown = false;
+        reason = msg('addNotListed');
+        cause = null;
+      } else {
+        cause ??= refusal?.message ?? null;
+        // It may be running all the same — see reportAddOutcome.
+        if (!refusal) startDownloadPolling(epoch);
+      }
+    }
   }
 
   return keptLinkOutcome(outcome, uri, reason, destination, { cause });
@@ -2236,14 +2456,17 @@ function causeOf(err) {
  * repeated by every caller that counts something up.
  */
 async function reportAddOutcome(added, failed, reason, extra = {}, epoch = sessionEpoch) {
-  if (added > 0) startDownloadPolling(epoch);
-
   // Refused and unconfirmed are not the same thing and are no longer counted as
   // one. A link turned down never reached the NAS; one whose answer went missing
   // may well be downloading right now. Rolled together, a batch of one refusal
   // and one unanswered create was announced as "0 added, 2 failed" over a
   // download that was already running, and the uncertainty never showed at all.
   const uncertain = extra.uncertain ?? 0;
+
+  // An unconfirmed download is watched as well: if it did arrive, its badge and
+  // its closing notice are what tells the user so. Not where the NAS has just
+  // refused to show its list — the watch would meet the same refusal.
+  if (added > 0 || (uncertain > 0 && !extra.namedReason)) startDownloadPolling(epoch);
   const refused   = Math.max(failed - uncertain, 0);
 
   const title = failed === 0 ? msg('extensionName') : msg('notifyPartial');
@@ -2353,9 +2576,32 @@ const CONFIRM_GAP_MS = 3000;
  * which is the exact string that was sent.
  */
 const LINK_MATCH = {
-  key: item => String(item).trim(),
-  taskKeys: task => [task.additional?.detail?.uri?.trim()],
+  key: item => uriForNas(item),
+  taskKeys: task => [uriForNas(task.additional?.detail?.uri)],
 };
+
+/**
+ * A matching URI in another folder does not confirm this submission.
+ *
+ * That needs a folder to compare with. With none chosen the NAS picks its own
+ * default, which is not known here, so the URI alone decides. Holding out for a
+ * folder left every such add unconfirmed while the NAS plainly listed it, and
+ * that invites the second press that adds the download twice.
+ */
+function downloadMatch(destination) {
+  if (!destination) return { ...LINK_MATCH, uncertainTaskKeys: () => [] };
+  const taskDestination = task => {
+    try { return normalizeDownloadDestination(task.additional?.detail?.destination); }
+    catch { return null; }
+  };
+  return {
+    key: LINK_MATCH.key,
+    taskKeys: task => taskDestination(task) === destination ? LINK_MATCH.taskKeys(task) : [],
+    // An older response does not always include a destination. Retain
+    // uncertainty instead of guessing.
+    uncertainTaskKeys: task => taskDestination(task) === null ? LINK_MATCH.taskKeys(task) : [],
+  };
+}
 
 /**
  * Ask the NAS which of these it ended up with.
@@ -2368,13 +2614,14 @@ const LINK_MATCH = {
  * from — the same string that was sent — so a link found there is on the NAS,
  * however the create ended.
  *
- * A link that was on the NAS before this add is found too. For the question
- * being asked that is still the right answer: it is there, sending it again
- * would only duplicate it.
+ * A matching link must also be in the requested destination, where one was
+ * requested. Missing folder metadata cannot prove that match — see
+ * downloadMatch.
  */
-async function onNas(wanted, epoch, taskKeys) {
+async function onNas(wanted, epoch, taskKeys, uncertainTaskKeys = () => []) {
   const looking = new Set(wanted);
   const found = new Set();
+  const unverified = new Set();
   // Whether the NAS had the *last* word, and that word was a task list. Only
   // that settles anything: Download Station lists a create a moment after
   // taking it, so an empty list early in the budget proves nothing, and an
@@ -2398,17 +2645,20 @@ async function onNas(wanted, epoch, taskKeys) {
         // API refusal after it is an answer about the lookup, not the create.
         const code = result.error?.code ?? 'unknown';
         const refusal = Object.assign(new Error(await describeTaskError(code)), { code });
-        return { found, answered, refusal };
+        return { found, answered, refusal, unverified };
       }
       for (const task of (result.success ? result.data?.tasks ?? [] : [])) {
         for (const key of taskKeys(task)) {
           if (key && looking.has(key)) found.add(key);
         }
+        for (const key of uncertainTaskKeys(task)) {
+          if (key && looking.has(key)) unverified.add(key);
+        }
       }
     } catch (err) {
       answered = false;
       // A different NAS is configured now; this add was never about that one.
-      if (err?.connectionChanged) return { found, answered, refusal };
+      if (err?.connectionChanged) return { found, answered, refusal, unverified };
       // A NAS that turned the sign-in down turns the next one down the same
       // way. Asking again only repeats a rejected password — or spends another
       // of the account's attempts on a wrong code — and buries the one thing
@@ -2419,12 +2669,12 @@ async function onNas(wanted, epoch, taskKeys) {
       // NAS as unreachable, throwing away the browser's own explanation. What
       // the create did stays unknown either way — that is the caller's to keep.
       if (err?.authFailed || err?.certificateError || err?.permissionMissing) {
-        return { found, answered, refusal: err };
+        return { found, answered, refusal: err, unverified };
       }
       // Not answering this time. There may still be room for another ask.
     }
     if (found.size === looking.size || Date.now() + CONFIRM_GAP_MS >= deadline) {
-      return { found, answered, refusal };
+      return { found, answered, refusal, unverified };
     }
     await sleep(CONFIRM_GAP_MS);
   }
@@ -2443,8 +2693,8 @@ async function settleUncertain(added, failed, epoch, match) {
   const uncertain = failed.filter(entry => entry.unknown);
   if (uncertain.length === 0) return null;
 
-  const { found, answered, refusal } = await onNas(
-    uncertain.map(entry => match.key(entry.item)), epoch, match.taskKeys);
+  const { found, answered, refusal, unverified } = await onNas(
+    uncertain.map(entry => match.key(entry.item)), epoch, match.taskKeys, match.uncertainTaskKeys);
 
   for (let i = failed.length - 1; i >= 0; i--) {
     const entry = failed[i];
@@ -2458,7 +2708,7 @@ async function settleUncertain(added, failed, epoch, match) {
     // the question stays open and the entry keeps its mark: an open outcome
     // reported as a plain failure is exactly what invited the second press
     // that put the same link on the NAS twice.
-    if (!answered) continue;
+    if (!answered || unverified.has(match.key(entry.item))) continue;
     entry.unknown = false;
     entry.message = msg('addNotListed');
     entry.certificateError = false;
@@ -2467,6 +2717,19 @@ async function settleUncertain(added, failed, epoch, match) {
   // Handed up so the reason can be named. The add's own outcome stays unknown:
   // the lookup not getting in says nothing about what the create did.
   return refusal;
+}
+
+/**
+ * A link as it goes to the NAS.
+ *
+ * The API separates links with commas. In a magnet link one only ever stands in
+ * a name or another value, where "%2C" means exactly the same to whoever reads
+ * it, so it is written that way. In a web address it may not mean the same —
+ * see unsendableUri.
+ */
+function uriForNas(uri) {
+  const link = String(uri ?? '').trim();
+  return /^magnet:/i.test(link) ? link.replaceAll(',', '%2C') : link;
 }
 
 /**
@@ -2480,17 +2743,40 @@ async function settleUncertain(added, failed, epoch, match) {
  *
  * The API separates links with commas, so one that contains a comma cannot be
  * told apart from two. Percent-encoding it would alter the address we were
- * given, so it is refused by name instead.
+ * given, so it is refused by name instead. A magnet link is the exception — see
+ * uriForNas.
  */
 function unsendableUri(uri) {
-  return String(uri ?? '').includes(',') ? msg('linkHasComma') : null;
+  return uriForNas(uri).includes(',') ? msg('linkHasComma') : null;
 }
 
 // Download Station rejects task creation with more than 50 URIs per call,
 // so bulk adds are split into batches of this size.
 const MAX_URIS_PER_TASK_CALL = 50;
 
-async function apiAddTaskBatch(urls, unzipPassword, epoch = sessionEpoch, { destination = '' } = {}) {
+function normalizeDownloadDestination(value) {
+  const path = normalizeDestinationPath(value);
+  if (path === null) throw new Error(msg('folderInvalidPath'));
+  return path;
+}
+
+/**
+ * The folder one submission goes to. Missing means the saved preference; an
+ * explicitly empty path asks for the NAS's own default even when the extension
+ * has a different one saved.
+ *
+ * A saved folder that cannot be used says where to correct it. Versions up to
+ * 1.1.6 stored whatever was typed, and "enter a path" means little to someone
+ * who has just right-clicked a link.
+ */
+function downloadTarget(destination, settings) {
+  if (destination !== undefined) return normalizeDownloadDestination(destination);
+  const path = normalizeDestinationPath(settings.defaultDestination);
+  if (path === null) throw new Error(msg('defaultDestinationInvalid'));
+  return path;
+}
+
+async function apiAddTaskBatch(urls, unzipPassword, epoch = sessionEpoch, { destination } = {}) {
   return withSession(async (settings, sid, apis) => {
     const base = buildBaseUrl(settings.protocol, settings.host, settings.port);
     const endpoint = `${base}/${apis.taskPath}`;
@@ -2499,12 +2785,10 @@ async function apiAddTaskBatch(urls, unzipPassword, epoch = sessionEpoch, { dest
       api:     'SYNO.DownloadStation.Task',
       version: String(apis.taskVersion),
       method:  'create',
-      uri:     urls.join(','),
+      uri:     urls.map(uriForNas).join(','),
       _sid:    sid,
     });
-    // A retry names the folder its task was in; everything else goes where the
-    // settings say, or to the NAS's own default.
-    const target = destination || settings.defaultDestination;
+    const target = downloadTarget(destination, settings);
     if (target) {
       body.set('destination', target);
     }
@@ -2557,10 +2841,11 @@ const MAX_ITEMISED = 50;
  * the batch already told us. And once the budget is spent the rest are reported
  * together rather than one call at a time.
  */
-async function addBatchWithDetail(batch, unzipPassword, added, failed, budget, epoch = sessionEpoch) {
+async function addBatchWithDetail(batch, unzipPassword, added, failed, budget, epoch = sessionEpoch,
+  { destination } = {}) {
   let refused;
   try {
-    const result = await apiAddTaskBatch(batch, unzipPassword, epoch);
+    const result = await apiAddTaskBatch(batch, unzipPassword, epoch, { destination });
     if (result.success) { added.push(...batch); return; }
     // Carried along with the refusal: the folder this create sent is the one the
     // error text has to name, whatever the setting says by the time it is read.
@@ -2590,7 +2875,7 @@ async function addBatchWithDetail(batch, unzipPassword, added, failed, budget, e
   for (let i = 0; i < batch.length; i++) {
     const item = batch[i];
     try {
-      const result = await apiAddTaskBatch([item], unzipPassword, epoch);
+      const result = await apiAddTaskBatch([item], unzipPassword, epoch, { destination });
       if (result.success) added.push(item);
       else failed.push({ item, code: result.error?.code ?? 'unknown',
         destinationUsed: result.destinationUsed });
@@ -2615,7 +2900,14 @@ async function addBatchWithDetail(batch, unzipPassword, added, failed, budget, e
   }
 }
 
-async function addDownloadTasksBulk(urls, unzipPassword, { announce = false, epoch, connection } = {}) {
+/**
+ * `onProgress` hears after every batch how many links the NAS has confirmed and
+ * which ones are still open — see noteUnfinishedAdd.
+ */
+async function addDownloadTasksBulk(urls, unzipPassword,
+  { announce = false, epoch, connection, destination, onProgress } = {}) {
+  // The same link twice is one download, not two.
+  urls = [...new Set(urls)];
   if (await connectionChangedSince(epoch, connection)) {
     return reportAddOutcome(0, urls.length, msg('addConnectionChanged'), {
       failedUrls: [...urls], connectionChanged: true, deliveryUnknown: false, configError: false,
@@ -2625,6 +2917,18 @@ async function addDownloadTasksBulk(urls, unzipPassword, { announce = false, epo
     return { success: false, setupRequired: true, error: { message: msg('setupRequired') } };
   }
   epoch ??= sessionEpoch;
+
+  // Keep the destination for the whole submission, including batches and
+  // individual retries. A settings edit while the NAS wakes must not split
+  // one list of downloads between different folders.
+  let target;
+  try {
+    target = downloadTarget(destination, await getSettings());
+  } catch (err) {
+    return reportAddOutcome(0, urls.length, err.message, {
+      failedUrls: [...urls], deliveryUnknown: false, configError: true,
+    }, epoch);
+  }
 
   const added = [];
   const failed = [];
@@ -2662,7 +2966,7 @@ async function addDownloadTasksBulk(urls, unzipPassword, { announce = false, epo
       permissionMissing: err.permissionMissing === true,
       connectionChanged: err.connectionChanged === true,
       failedUrls: [...urls], deliveryUnknown: false,
-      configError: err.authFailed === true || err.permissionMissing === true,
+      configError: err.authFailed === true || err.permissionMissing === true || err.wrongAddress === true,
     }, epoch);
   }
 
@@ -2672,7 +2976,10 @@ async function addDownloadTasksBulk(urls, unzipPassword, { announce = false, epo
 
   const batches = chunk(sendable, MAX_URIS_PER_TASK_CALL);
   for (let i = 0; i < batches.length; i++) {
-    await addBatchWithDetail(batches[i], unzipPassword, added, failed, budget, epoch);
+    await addBatchWithDetail(batches[i], unzipPassword, added, failed, budget, epoch,
+      { destination: target });
+    await onProgress?.(added.length,
+      [...failed.map(entry => entry.item), ...batches.slice(i + 1).flat()]);
 
     // A NAS that turns the sign-in down turns the next one down the same way.
     // Two hundred and fifty links meant six refused logins, each one another
@@ -2691,9 +2998,418 @@ async function addDownloadTasksBulk(urls, unzipPassword, { announce = false, epo
   }
 
   // Whatever went unanswered is settled against the task list — see onNas.
-  const lookupRefused = await settleUncertain(added, failed, epoch, LINK_MATCH);
+  const lookupRefused = await settleUncertain(added, failed, epoch, downloadMatch(target));
 
   return summariseAdd(added, failed, lookupRefused, epoch);
+}
+
+// Folder browsing is optional. Discover its API only when opening the picker,
+// and never make an unavailable File Station block ordinary downloads.
+let cachedFileStation = null;
+const FOLDER_PAGE_SIZE = 200;
+// File Station's 105 means no application permission, not an expired session.
+const FOLDER_SESSION_ERRORS = new Set([106, 107, 119, 150]);
+
+/** A folder sign-in on its way, shared like loginInFlight. */
+let folderLoginInFlight = null;
+
+function getFolderSession(settings, apis, epoch) {
+  if (cachedFolderSid) return Promise.resolve(cachedFolderSid);
+  if (!folderLoginInFlight) {
+    const attempt = login(settings, undefined, apis, { epoch, session: FOLDER_SESSION })
+      .then(({ sid }) => queueSettingsWrite(async () => {
+        if (epoch !== sessionEpoch) {
+          logoutSession(sid, settings, apis, FOLDER_SESSION);
+          checkSessionEpoch(epoch);
+        }
+        cachedFolderSid = sid;
+        await browser.storage.session.set({ folderSid: sid });
+        return sid;
+      }))
+      .finally(() => { if (folderLoginInFlight === attempt) folderLoginInFlight = null; });
+    folderLoginInFlight = attempt;
+  }
+  return folderLoginInFlight;
+}
+
+/**
+ * Run a File Station call on a session of its own, signing in again once if
+ * that one has expired.
+ *
+ * Synology's guide asks for a sign-in with session=FileStation. Borrowing the
+ * Download Station one also tied the two together: a refusal while browsing
+ * threw away the session the downloads run on.
+ *
+ * Neither its success nor its failure says anything about Download Station, so
+ * nothing is recorded about the connection. But an account DSM has just turned
+ * down is not offered to it once more — see blockedSignIn.
+ *
+ * Nor is a File Station sign-in repeated that DSM refused: enough of those and
+ * it locks this computer out. The session the downloads run on is tried instead,
+ * which is all an account with two-factor sign-in and no trusted device has. It
+ * is only borrowed: what File Station says to it must not end it.
+ */
+async function withFolderSession(run, epoch, signal) {
+  const settings = await getSettings();
+  const current = () => { signal?.throwIfAborted(); checkSessionEpoch(epoch); };
+  current();
+  if (!cachedFolderSid && cachedConnectFailure) throw blockedSignIn();
+  const apis = await discoverApiPaths(settings.protocol, settings.host, settings.port);
+  const borrowSession = async () => {
+    const sid = await getSession(settings, apis);
+    current();
+    return run(settings, sid);
+  };
+  if (folderLoginRefused) return borrowSession();
+  for (let renewed = false; ; renewed = true) {
+    current();
+    let sid;
+    try {
+      sid = await getFolderSession(settings, apis, epoch);
+    } catch (err) {
+      if (!err?.authFailed) throw err;
+      current();
+      folderLoginRefused = true;
+      await browser.storage.session.set({ folderLoginRefused });
+      // Without a session to borrow it would take one more sign-in to get one.
+      if (!cachedSid) throw err;
+      return borrowSession();
+    }
+    current();
+    const result = await run(settings, sid);
+    if (result.success || renewed || !FOLDER_SESSION_ERRORS.has(result.error?.code)) return result;
+    if (cachedFolderSid === sid) await clearFolderSession();
+  }
+}
+
+/** Where one of File Station's APIs is found, provided it offers `version`. */
+async function discoverFileStation(api, version, settings, epoch, signal) {
+  signal?.throwIfAborted();
+  if (cachedFileStation?.epoch !== epoch) cachedFileStation = { epoch, apis: new Map() };
+  const { apis } = cachedFileStation;
+  const base = buildBaseUrl(settings.protocol, settings.host, settings.port);
+  if (apis.has(api + version)) return `${base}/${apis.get(api + version)}`;
+  const body = new URLSearchParams({
+    api: 'SYNO.API.Info', version: '1', method: 'query', query: api,
+  });
+  const response = await apiFetch(`${base}/query.cgi`, { method: 'POST', body }, { epoch, signal });
+  const result = await response.json();
+  checkSessionEpoch(epoch);
+  const info = result?.success && result.data?.[api];
+  // Only accept a relative CGI path inside webapi. This response chooses the
+  // endpoint to which the next request sends the session id.
+  if (!info || Number(info.minVersion ?? 1) > version || Number(info.maxVersion ?? 1) < version
+      || typeof info.path !== 'string' || !/^[\w.-]+(?:\/[\w.-]+)*\.cgi$/.test(info.path)
+      || info.path.split('/').some(part => part === '.' || part === '..')) {
+    throw Object.assign(new Error(msg('folderBrowseUnavailable')), { fileStationMissing: true });
+  }
+  apis.set(api + version, info.path);
+  return `${base}/${info.path}`;
+}
+
+async function apiListFolders(path, connection, signal) {
+  signal?.throwIfAborted();
+  const epoch = await taskActionEpoch(connection);
+  if (typeof path !== 'string' || (path !== '' && !path.startsWith('/'))) {
+    throw new Error(msg('folderInvalidPath'));
+  }
+  const folderPath = path === '' ? '' : `/${normalizeDownloadDestination(path)}`;
+  const result = await withFolderSession(async (settings, sid) => {
+    const endpoint = await discoverFileStation('SYNO.FileStation.List', 1, settings, epoch, signal);
+    const folders = new Map();
+    const pages = new Set();
+    let offset = 0;
+    for (;;) {
+      signal?.throwIfAborted();
+      checkSessionEpoch(epoch);
+      const body = new URLSearchParams({
+        api: 'SYNO.FileStation.List', version: '1',
+        method: folderPath ? 'list' : 'list_share',
+        offset: String(offset), limit: String(FOLDER_PAGE_SIZE),
+        sort_by: 'name', sort_direction: 'asc', _sid: sid,
+      });
+      if (folderPath) {
+        body.set('folder_path', folderPath);
+        body.set('filetype', 'dir');
+      } else {
+        // A download has nothing to do in a share this account can only read.
+        body.set('onlywritable', 'true');
+      }
+      const response = await apiFetch(endpoint, { method: 'POST', body }, { epoch, signal });
+      const page = await response.json();
+      signal?.throwIfAborted();
+      checkSessionEpoch(epoch);
+      if (!page?.success) {
+        const code = taskResultCode(page?.error?.code) ?? 'unknown';
+        // Whether File Station turned down this very folder. Only then are the
+        // shared folders worth asking for instead; a refused sign-in or a NAS
+        // that is not answering meets the next request in the same way.
+        return { success: false, folderRefused: folderPath !== '' && !FOLDER_SESSION_ERRORS.has(code),
+          error: { code, message: msg('folderBrowseFailed', String(code)) } };
+      }
+      const entries = page.data?.[folderPath ? 'files' : 'shares'];
+      if (!Array.isArray(entries)) throw new Error(msg('folderBrowseFailed', 'unknown'));
+      // Protect against a NAS ignoring offset: never loop forever or silently
+      // claim a complete listing when the same page is returned again.
+      const signature = JSON.stringify(entries.map(entry => entry?.path));
+      if (entries.length && pages.has(signature)) throw new Error(msg('folderBrowseFailed', 'unknown'));
+      pages.add(signature);
+      for (const entry of entries) {
+        if (!entry || entry.isdir === false || typeof entry.name !== 'string'
+            || typeof entry.path !== 'string' || !entry.path.startsWith('/')) continue;
+        let normalized;
+        try { normalized = `/${normalizeDownloadDestination(entry.path)}`; } catch { continue; }
+        // A returned entry must be an immediate child of this listing. Paths
+        // outside it must not become selectable, even in a malformed reply.
+        const parent = normalized.slice(0, normalized.lastIndexOf('/'));
+        if (parent !== folderPath) continue;
+        folders.set(normalized, { name: entry.name, path: normalized });
+      }
+      offset += entries.length;
+      const total = Number(page.data.total);
+      if (Number.isSafeInteger(total) && total >= 0) {
+        if (offset >= total) break;
+        if (entries.length === 0) throw new Error(msg('folderBrowseFailed', 'unknown'));
+      } else if (entries.length < FOLDER_PAGE_SIZE) break;
+    }
+    return { success: true, folders: [...folders.values()].sort((a, b) => a.name.localeCompare(b.name)),
+      path: folderPath };
+  }, epoch, signal);
+  checkSessionEpoch(epoch);
+  return result;
+}
+
+const folderRequests = new Map();
+const folderRequestKey = (sender, requestId) => JSON.stringify([sender.documentId ?? sender.url, requestId]);
+
+async function listFoldersForView(message, sender) {
+  if (!message.requestId) return apiListFolders(message.path, message.connection);
+  const key = folderRequestKey(sender, message.requestId);
+  const controller = new AbortController();
+  const request = { controller, senderUrl: sender.url, documentId: sender.documentId, requestId: message.requestId };
+  folderRequests.get(key)?.controller.abort();
+  folderRequests.set(key, request);
+  try {
+    return await apiListFolders(message.path, message.connection, controller.signal);
+  } catch (error) {
+    if (controller.signal.aborted) return { success: false, cancelled: true };
+    throw error;
+  } finally {
+    if (folderRequests.get(key) === request) folderRequests.delete(key);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Unpacking an archive the NAS already has
+// ---------------------------------------------------------------------------
+
+const EXTRACT_POLL_MS = 2000;
+const WRONG_ARCHIVE_PASSWORD = 1403;
+
+/**
+ * What File Station's codes mean for an archive. The first four are its own
+ * extraction codes, the others the general ones for quota, space and access.
+ */
+const EXTRACT_ERROR_KEYS = new Map([
+  [WRONG_ARCHIVE_PASSWORD, 'detail_extract_failed_wrong_password'],
+  [1401, 'detail_extract_failed_invalid_archive'], [1402, 'detail_extract_failed_invalid_archive'],
+  [1404, 'detail_extract_failed_invalid_archive'],
+  [415, 'detail_extract_failed_quota_reached'], [416, 'detail_extract_failed_disk_full'],
+  [105, 'extractDenied'], [407, 'extractDenied'], [411, 'extractDenied'],
+]);
+
+const NO_SUCH_OPERATION = 599;
+
+/** Tasks whose archive is being unpacked, for every open popup to show. */
+const extractions = new Map();
+
+function noteExtraction(ids, entry) {
+  for (const id of ids) {
+    if (entry) extractions.set(id, entry);
+    else extractions.delete(id);
+  }
+  return browser.storage.session.set({ extractions: Object.fromEntries(extractions) });
+}
+
+// Whatever an earlier instance of this page was following, this one is not.
+browser.storage.session.remove('extractions');
+
+/** Kept across restarts, or a task would be back to "failed" the next day. */
+function saveExtracted(record) {
+  if (record === null && extractedTasks === null) return;
+  extractedTasks = record;
+  return (record ? browser.storage.local.set({ extractedTasks })
+    : browser.storage.local.remove('extractedTasks')).catch(() => {});
+}
+
+function rememberExtracted(tasks, connection) {
+  const known = extractedTasks?.connection === connection ? extractedTasks.tasks : {};
+  return saveExtracted({ connection,
+    tasks: { ...known, ...Object.fromEntries(tasks.map(task => [task.id, createdAt(task)])) } });
+}
+
+/** Forget those deleted since, or started over in DSM. `tasks` as DSM lists them. */
+function pruneExtracted(tasks) {
+  const left = tasks.filter(task => wasExtracted(task, extractedTasks));
+  if (left.length === Object.keys(extractedTasks.tasks).length) return;
+  saveExtracted(left.length === 0 ? null : { ...extractedTasks,
+    tasks: Object.fromEntries(left.map(task => [task.id, createdAt(task)])) });
+}
+
+/**
+ * Where to start unpacking. An archive in several parts begins with the first,
+ * whichever of them the task was for. "part10" may belong to "part01" as well as
+ * to "part1", so both are named and the folder decides.
+ */
+function firstVolumes(name) {
+  const part = /^(.*\.part)(\d+)(\.rar)$/i.exec(name);
+  if (part) {
+    const [, stem, number, ending] = part;
+    return [...new Set(['1'.padStart(number.length, '0'), '1'].map(first => stem + first + ending))];
+  }
+  const split = /^(.*\.(?:7z|zip|rar))\.\d{3}$/i.exec(name);
+  if (split) return [`${split[1]}.001`];
+  const old = /^(.*\.)([rz])\d{2}$/i.exec(name);
+  if (!old) return [name];
+  const ending = { r: 'rar', R: 'RAR', z: 'zip', Z: 'ZIP' }[old[2]];
+  return [old[1] + ending];
+}
+
+/** The archive a task belongs to. The same for every part of it. */
+const archiveKey = task => JSON.stringify([task.additional?.detail?.destination,
+  firstVolumes(String(task.title ?? '')).at(-1)]);
+
+/** One File Station call. Version 2 takes its values as JSON. */
+function askFileStation(api, method, values, epoch, options = {}) {
+  return withFolderSession(async (settings, sid) => {
+    const endpoint = await nothingSent(discoverFileStation(api, 2, settings, epoch));
+    const body = new URLSearchParams({ api, version: '2', method, _sid: sid });
+    for (const [key, value] of Object.entries(values)) body.set(key, JSON.stringify(value));
+    const response = await apiFetch(endpoint, { method: 'POST', body }, { epoch, ...options });
+    const result = await response.json();
+    checkSessionEpoch(epoch);
+    return result ?? {};
+  }, epoch);
+}
+
+/** Why File Station did not do it, or null. The nested code is the precise one. */
+function extractionRefusal(result) {
+  const error = result.success === true ? result.data?.error ?? result.data : result.error;
+  const codes = [...(Array.isArray(error?.errors) ? error.errors : []).map(item => item?.code), error?.code]
+    .map(taskResultCode).filter(code => code !== null && code !== 0);
+  if (codes.length === 0) return result.success === true ? null : 'unknown';
+  return codes.includes(WRONG_ARCHIVE_PASSWORD) ? WRONG_ARCHIVE_PASSWORD : codes[0];
+}
+
+function extractionFailed(code) {
+  const key = EXTRACT_ERROR_KEYS.get(code);
+  return Object.assign(
+    new Error(key ? msg(key) : msg('errWithCode', msg('detail_extract_failed'), String(code))),
+    { wrongPassword: code === WRONG_ARCHIVE_PASSWORD });
+}
+
+/**
+ * Unpack the archive of a task that was downloaded but not extracted.
+ *
+ * Downloading it again, as Retry does, put a second copy named "(1)" beside the
+ * first. The archive is there, so File Station unpacks that one — into a
+ * subfolder of its own: there it can replace what an earlier attempt with the
+ * wrong password left behind, without touching anything else.
+ *
+ * Afterwards the task is listed as finished, with those of the archive's other
+ * parts — see showExtracted. Like any other download it stays until removed.
+ */
+async function extractArchive(id, password, epoch) {
+  const listed = await nothingSent(apiListTasks(epoch));
+  if (!listed.success) {
+    return { success: false, error: { message: await describeTaskError(listed.error?.code ?? 'unknown') } };
+  }
+  const waiting = (listed.data?.tasks ?? []).filter(canExtractAgain);
+  const task = waiting.find(item => item.id === id);
+  if (!task) return { success: false, error: { message: msg('taskListStale') } };
+  const parts = waiting.filter(item => archiveKey(item) === archiveKey(task));
+  const ids = parts.map(item => item.id);
+
+  return withTaskActionLock(ids, epoch, async () => {
+    stayAwake(true);
+    // How this ends is reported below, not by the watch.
+    stopWatching(ids);
+    const connection = connectionKey(await getSettings());
+    let outcome;
+    try {
+      await noteExtraction(ids, { connection, progress: 0 });
+      await unpack(task, password, epoch,
+        progress => noteExtraction(ids, { connection, progress }));
+      await rememberExtracted(parts, connection);
+      outcome = { success: true, message: msg('archiveExtracted', task.title) };
+    } catch (err) {
+      // Sent, but without a last word: it may be done all the same.
+      const uncertain = err.sent === true || err.deliveryUnknown === true;
+      outcome = { success: false, wrongPassword: err.wrongPassword === true, deliveryUnknown: uncertain,
+        error: { message: uncertain ? msg('extractUncertain') : err.message } };
+    } finally {
+      await noteExtraction(ids, null);
+      stayAwake(false);
+    }
+    // An open popup says so itself.
+    if (!popupOpen()) {
+      if (outcome.success) notify('finished', msg('extensionName'), outcome.message);
+      else notify('failed', msg(outcome.deliveryUnknown ? 'extensionName' : 'notifyExtractFailed'),
+        `${task.title}: ${outcome.error.message}`);
+    }
+    return outcome;
+  });
+}
+
+/** Resolves once File Station is done; anything else is thrown. */
+async function unpack(task, password, epoch, onProgress) {
+  const title = String(task.title ?? '');
+  const destination = task.additional?.detail?.destination;
+  const folder = normalizeDestinationPath(destination);
+  const missing = () => new Error(msg('archiveNotFound', title, String(destination ?? '')));
+  if (!folder || !normalizeDestinationPath(title) || title.includes('/')) throw missing();
+
+  let started = false;
+  const ask = async (api, method, values, options) => {
+    try {
+      return await askFileStation(api, method, values, epoch, options);
+    } catch (err) {
+      if (err.fileStationMissing) throw extractionFailed(105);
+      // From here on File Station is working on it, whatever becomes of us.
+      if (started) err.sent = true;
+      throw err;
+    }
+  };
+
+  const paths = firstVolumes(title).map(name => `/${folder}/${name}`);
+  const info = await nothingSent(ask('SYNO.FileStation.List', 'getinfo', { path: paths }));
+  const files = Array.isArray(info.data?.files) ? info.data.files : [];
+  const archive = paths.find(path => files.some(file => file?.path === path && file.isdir === false));
+  if (!archive) {
+    const refusal = extractionRefusal(info);
+    throw EXTRACT_ERROR_KEYS.has(refusal) ? extractionFailed(refusal) : missing();
+  }
+
+  const start = await ask('SYNO.FileStation.Extract', 'start', {
+    file_path: archive, dest_folder_path: `/${folder}`,
+    overwrite: true, keep_dir: true, create_subfolder: true,
+    ...(password ? { password } : {}),
+  }, { repeatable: false });
+  const refused = extractionRefusal(start);
+  if (refused !== null || !start.data?.taskid) throw extractionFailed(refused ?? 'unknown');
+  started = true;
+
+  for (let shown = 0; ;) {
+    await sleep(EXTRACT_POLL_MS);
+    const status = await ask('SYNO.FileStation.Extract', 'status', { taskid: start.data.taskid });
+    const refusal = extractionRefusal(status);
+    // No longer known there, for instance after a restart: it may be done.
+    if (refusal === NO_SUCH_OPERATION) throw Object.assign(new Error(), { sent: true });
+    if (refusal !== null) throw extractionFailed(refusal);
+    if (status.data?.finished === true) return;
+    const progress = Math.floor(Math.min(1, nonNegativeNumber(status.data?.progress)) * 100);
+    if (progress !== shown) await onProgress(shown = progress);
+  }
 }
 
 /**
@@ -2723,8 +3439,13 @@ async function apiListTasks(epoch = sessionEpoch, { deadline } = {}) {
     // first back with every action on them; the poll compares the second.
     return { ...json, connection: connectionKey(settings), listSeq };
   }, { epoch, deadline });
-  if (result.success && listSeq > newestListAnswered) newestListAnswered = listSeq;
-  return result;
+  const newest = result.success && listSeq > newestListAnswered;
+  if (newest) newestListAnswered = listSeq;
+  const tasks = result.data?.tasks;
+  if (!result.success || !Array.isArray(tasks) || extractedTasks?.connection !== result.connection) return result;
+  const shown = showExtracted(tasks, extractedTasks, result.connection);
+  if (newest) pruneExtracted(tasks);
+  return { ...result, data: { ...result.data, tasks: shown } };
 }
 
 /**
@@ -3015,7 +3736,7 @@ async function wakeNas({ announce = false, epoch = sessionEpoch } = {}) {
       // or waiting for another probe, while this add still owns the queue.
       checkSessionEpoch(epoch);
       // It answered, just not with a 200 — waiting will not change that.
-      if (!err.nasUnreachable) throw err;
+      if (!err.nasUnreachable) throw explainAnswer(err, url);
       // Only start another probe if there is room for it to finish. Checking
       // afterwards would let the last one overrun the budget by its full length.
       if (Date.now() + WAKE_PROBE_TIMEOUT_MS + WAKE_GAP_MS > deadline) throw err;
@@ -3103,6 +3824,26 @@ let addQueue = Promise.resolve();
 /** Keeps the two storage writes in the order they were asked for. */
 let busyWrite = Promise.resolve();
 
+/**
+ * Keep Firefox from stopping this page while an add or an extraction is running.
+ *
+ * It does so after 30 seconds without extension activity, and waiting for the
+ * NAS does not count as any. A create for 17 links or more may take longer than
+ * that: the NAS had the links, its answer was cut off, and the list in the
+ * popup stood there untouched. Any call into the browser counts, so the
+ * cheapest one is made now and then.
+ */
+const KEEP_AWAKE_MS = 10000;
+let keepAwakeTimer = null;
+let awakeFor = 0;
+
+function stayAwake(on) {
+  awakeFor += on ? 1 : -1;
+  if (on && awakeFor === 1) {
+    keepAwakeTimer = setInterval(() => { browser.runtime.getPlatformInfo(); }, KEEP_AWAKE_MS);
+  } else if (awakeFor === 0) clearInterval(keepAwakeTimer);
+}
+
 function markAddBusy(busy) {
   busyWrite = busyWrite
     .then(() => (busy
@@ -3113,7 +3854,9 @@ function markAddBusy(busy) {
 }
 
 function finishAdd() {
-  if (--addsPending === 0) return markAddBusy(false);
+  if (--addsPending > 0) return;
+  stayAwake(false);
+  return markAddBusy(false);
 }
 
 /**
@@ -3130,7 +3873,10 @@ function enqueueAdd(fn) {
   // whatever NAS had been configured in the meantime.
   const epoch = sessionEpoch;
   addsPending++;
-  if (addsPending === 1) markAddBusy(true);
+  if (addsPending === 1) {
+    markAddBusy(true);
+    stayAwake(true);
+  }
   // Runs whichever way the one before it ended; its own outcome is the
   // caller's, while the chain carries on regardless.
   const run = addQueue.then(() => fn(epoch), () => fn(epoch)).finally(finishAdd);
@@ -3153,6 +3899,61 @@ function exclusiveAdd(fn) {
 }
 
 /**
+ * Links handed over from a web page that are on their way, by link and
+ * connection, and until when they count as the same request.
+ */
+const pageLinks = new Map();
+/** The second half of a double click can come after a quick NAS has answered. */
+const SAME_LINK_MS = 3000;
+
+/**
+ * Add links picked on a page, leaving out any that are already on their way.
+ *
+ * A page shows nothing while the NAS is being woken, so people click again, and
+ * a double click is two clicks to begin with. Each used to become a download.
+ * Whoever asks a second time gets the outcome of the first. Only a link that has
+ * failed may be asked for again at once.
+ */
+function addFromPage(urls, run) {
+  const now = Date.now();
+  for (const [key, link] of pageLinks) if (link.until <= now) pageLinks.delete(key);
+
+  const keyOf = url => JSON.stringify([sessionEpoch, uriForNas(url)]);
+  const fresh = [...new Set(urls)].filter(url => !pageLinks.has(keyOf(url)));
+  if (fresh.length === 0) return pageLinks.get(keyOf(urls[0])).outcome;
+
+  const link = { outcome: run(fresh), until: Infinity };
+  for (const url of fresh) pageLinks.set(keyOf(url), link);
+  link.outcome.then(
+    result => { link.until = result?.success ? Date.now() + SAME_LINK_MS : 0; },
+    () => { link.until = 0; });
+  return link.outcome;
+}
+
+/**
+ * Note which links of the popup's add are still without an answer.
+ *
+ * Should this page be stopped in spite of everything — a crash is enough — the
+ * next one finds the note and can say so. Without it the links simply stood in
+ * the list as if they had never been sent, and sending them again added every
+ * one of them twice.
+ */
+function noteUnfinishedAdd(note) {
+  return browser.storage.session.set({ unfinishedAdd: note });
+}
+
+/** A note left behind means an add was cut off. Turn it into an outcome. */
+async function reportInterruptedAdd() {
+  const { unfinishedAdd } = await browser.storage.session.get({ unfinishedAdd: null });
+  if (!unfinishedAdd) return;
+  const { added, urls, connection, version, addDestinationDraftRevision } = unfinishedAdd;
+  await stateReady;
+  await recordForPopup(await reportAddOutcome(added, urls.length, msg('notifyUncertain'), {
+    uncertain: urls.length, failedUrls: urls, deliveryUnknown: true, configError: false,
+  }), connection, version, addDestinationDraftRevision);
+}
+
+/**
  * Leave the outcome where a popup that was not there can still find it.
  *
  * Everything the popup does with a result — empty the list, put the refused
@@ -3167,7 +3968,9 @@ function exclusiveAdd(fn) {
  * the list in the popup, and writing its links there would put URLs in front of
  * someone who never typed them.
  */
-async function recordForPopup(result, connection, version = null) {
+async function recordForPopup(result, connection, version = null, addDestinationDraftRevision = null) {
+  const ownsDestination = Number.isSafeInteger(addDestinationDraftRevision) && addDestinationDraftRevision >= 0;
+  if (ownsDestination) result = { ...result, addDestinationDraftRevision };
   // Nothing was attempted, and the popup finds an unconfigured connection on
   // its own — recording it would only produce a message about zero links.
   if (!result.setupRequired) {
@@ -3182,13 +3985,19 @@ async function recordForPopup(result, connection, version = null) {
     // refusal that still looked current, and the popup shut the new sign-in out
     // over credentials nobody was using any more. Taken when the add was asked
     // for, for the same reason the key is.
-    const values = { lastAdd: { ...result, connection, connectionVersion: version, at: Date.now() } };
+    // The note goes with the same write: from here on the outcome itself is on
+    // record, and an interruption can no longer lose it.
+    const values = { unfinishedAdd: null,
+      lastAdd: { ...result, connection, connectionVersion: version, at: Date.now() } };
     if (Array.isArray(result.failedUrls)) {
       values.bulkDraft = result.success ? '' : result.failedUrls.join('\n');
     }
     // Commit the draft with the result before releasing the add lock. Closing
     // the popup while it displays the result cannot resurrect submitted links.
     await browser.storage.session.set(values);
+    if (result.success && ownsDestination) {
+      await updateAddDestinationDraft({ operation: 'clear', revision: addDestinationDraftRevision, connection });
+    }
   }
   return result;
 }
@@ -3196,7 +4005,11 @@ async function recordForPopup(result, connection, version = null) {
 // A fresh script means nothing of ours is running, whatever a leftover flag from
 // a suspended instance may claim. lastAdd and lastConnect deliberately survive:
 // they are results waiting to be read, not claims about what is happening now.
-browser.storage.session.remove('addInFlight');
+//
+// Ahead of any add this script is asked for, whose own note and flag must not be
+// taken for the leftovers.
+addQueue = busyWrite = reportInterruptedAdd().catch(() => {})
+  .then(() => browser.storage.session.remove(['unfinishedAdd', 'addInFlight']));
 
 /**
  * Bail out before touching the API when the connection was never set up.
@@ -3237,6 +4050,13 @@ async function addDownloadTask(url, { announce = false, epoch } = {}) {
   }
   epoch ??= sessionEpoch;
 
+  let target;
+  try { target = downloadTarget(undefined, await getSettings()); }
+  catch (error) {
+    notifyAlways(msg('notifyFailed'), error.message);
+    return { success: false, deliveryUnknown: false, error: { message: error.message } };
+  }
+
   // Same as the bulk path: get the NAS answering before writing anything,
   // because this create gets one attempt and is never repeated. Caught on its
   // own, because nothing has been sent yet — the error carries the "delivery
@@ -3253,7 +4073,9 @@ async function addDownloadTask(url, { announce = false, epoch } = {}) {
       return { success: false, connectionChanged: true, deliveryUnknown: false,
         error: { message: msg('addConnectionChanged') } };
     }
-    if (err.authFailed || err.permissionMissing) notifyAlways(msg('notifyError'), shortReason(err));
+    if (err.authFailed || err.permissionMissing || err.wrongAddress) {
+      notifyAlways(msg('notifyError'), shortReason(err));
+    }
     else notify('failed', msg('notifyError'), shortReason(err));
     return { success: false, deliveryUnknown: false,
       certificateError: err.certificateError === true,
@@ -3261,7 +4083,7 @@ async function addDownloadTask(url, { announce = false, epoch } = {}) {
   }
 
   try {
-    const result = await apiAddTaskBatch([url], undefined, epoch);
+    const result = await apiAddTaskBatch([url], undefined, epoch, { destination: target });
     if (result.success) {
       notify('added', msg('extensionName'), msg('notifyAdded'));
       // Also refreshes the badge right away via its immediate first tick.
@@ -3272,11 +4094,14 @@ async function addDownloadTask(url, { announce = false, epoch } = {}) {
       // A broken destination breaks every download, so it is always reported.
       if (isConfigError(code)) notifyAlways(msg('notifyFailed'), body);
       else notify('failed', msg('notifyFailed'), body);
+      // The page a magnet was clicked on shows this answer itself, and a bare
+      // code says nothing there.
+      return { ...result, error: { ...result.error, message: body } };
     }
     return result;
   } catch (err) {
     // A sign-in failure gets through either way — see notify() above.
-    if (err.authFailed || (err.permissionMissing && !err.deliveryUnknown)) {
+    if (err.authFailed || err.wrongAddress || (err.permissionMissing && !err.deliveryUnknown)) {
       notifyAlways(msg('notifyError'), shortReason(err));
     } else if (err.connectionChanged) {
       // Changed while the NAS was being woken; the create was never sent.
@@ -3287,7 +4112,9 @@ async function addDownloadTask(url, { announce = false, epoch } = {}) {
       // Our own deadline ran out with the request already on its way. Ask the
       // NAS what became of it: leaving it to the user is what got the same
       // download queued twice, once by right-click and once by hand.
-      const { found, answered, refusal } = await onNas([LINK_MATCH.key(url)], epoch, LINK_MATCH.taskKeys);
+      const match = downloadMatch(target);
+      const { found, answered, refusal, unverified } = await onNas(
+        [match.key(url)], epoch, match.taskKeys, match.uncertainTaskKeys);
       if (found.size > 0) {
         notify('added', msg('extensionName'), msg('notifyAdded'));
         startDownloadPolling(epoch);
@@ -3312,9 +4139,12 @@ async function addDownloadTask(url, { announce = false, epoch } = {}) {
       // Same three outcomes as the bulk path — see settleUncertain. Only the
       // answering NAS has refused the download; without an answer the question
       // stays open, and the mark travels with it.
-      const body = msg(answered ? 'addNotListed' : 'addNasUnreachable');
-      notify('failed', answered ? msg('notifyFailed') : msg('notifyError'), body);
-      return { success: false, deliveryUnknown: !answered, error: { message: body } };
+      const ambiguous = unverified.has(match.key(url));
+      // It may be running all the same — see reportAddOutcome.
+      if (!answered || ambiguous) startDownloadPolling(epoch);
+      const body = msg(ambiguous ? 'notifyUncertain' : answered ? 'addNotListed' : 'addNasUnreachable');
+      notify('failed', ambiguous ? msg('notifyAddUnconfirmed') : answered ? msg('notifyFailed') : msg('notifyError'), body);
+      return { success: false, deliveryUnknown: !answered || ambiguous, error: { message: body } };
     } else {
       notify('failed', msg('notifyError'), shortReason(err));
     }
@@ -3457,20 +4287,36 @@ async function resumeWatch(tasks, epoch) {
   rememberWatched(tasks);
 }
 
-/**
- * True while any popup or extension tab is open. Each view owns a port so
- * closing one cannot log out another view that is still refreshing.
- */
-let popupOpen = false;
 const popupPorts = new Set();
 
+/**
+ * True while any popup or extension tab is open.
+ *
+ * Each view opens a port, but Firefox cuts it whenever it suspends this page,
+ * and the view stays on screen without one. So the browser is asked as well —
+ * otherwise a watch ending just then signed the open popup out.
+ */
+function popupOpen() {
+  return popupPorts.size > 0
+    || browser.extension.getViews().some(view => view !== globalThis);
+}
+
 browser.runtime.onConnect.addListener((port) => {
-  if (port.name !== 'popup') return;
+  const prefix = /^popup:([a-zA-Z0-9-]{1,160})$/.exec(port.name)?.[1];
+  if ((!prefix && port.name !== 'popup') || typeof port.sender?.url !== 'string'
+      || !port.sender.url.startsWith(browser.runtime.getURL(''))) return;
   popupPorts.add(port);
-  popupOpen = true;
   port.onDisconnect.addListener(() => {
     popupPorts.delete(port);
-    popupOpen = popupPorts.size > 0;
+    if (!prefix) return;
+    // Toolbar popups disappear on an outside click without a reliable final
+    // async message. Their port outlives that page long enough to cancel only
+    // its reads, including when another extension view is still open.
+    for (const request of folderRequests.values()) {
+      if (request.senderUrl !== port.sender.url || !request.requestId.startsWith(`${prefix}-`)) continue;
+      if (request.documentId && port.sender.documentId && request.documentId !== port.sender.documentId) continue;
+      request.controller.abort();
+    }
   });
 });
 
@@ -3508,6 +4354,17 @@ function clearWatched() {
 }
 
 /**
+ * Leave these tasks out of the closing tally. DSM lists an archive as failed
+ * all the while it is unpacked again, and a poll in between announced the very
+ * failure that was just being put right.
+ */
+function stopWatching(ids) {
+  const before = watchedIds.size;
+  for (const id of ids) watchedIds.delete(id);
+  if (watchedIds.size < before) browser.storage.session.set({ watchedIds: [...watchedIds] });
+}
+
+/**
  * Note every task that is running right now. Called on each tick rather than
  * only at the start, so links added while a watch is already going join the
  * same tally instead of starting a second one.
@@ -3530,18 +4387,24 @@ function rememberWatched(tasks) {
  * Only the tasks that were actually running while we watched are counted —
  * downloads that were already sitting finished beforehand are not news, and
  * counting them would make every notification look like a big haul.
+ *
+ * One notice, two switches. It is about failures when nothing else happened, or
+ * when they are all the user wants to hear about — and used to go by the
+ * "finished" switch alone, which kept a failed download quiet.
  */
-function notifyWatchFinished(tasks) {
+async function notifyWatchFinished(tasks) {
   if (watchedIds.size === 0) return;
 
-  const statusById = new Map(tasks.map(t => [t.id, t.status?.toLowerCase()]));
-  let done = 0, failed = 0, paused = 0;
+  const taskById = new Map(tasks.map(t => [t.id, t]));
+  let done = 0, failed = 0, paused = 0, notExtracted = 0;
 
   for (const id of watchedIds) {
-    const status = statusById.get(id);
-    if (status === undefined) continue; // deleted while we were watching
+    const task = taskById.get(id);
+    if (task === undefined) continue; // deleted while we were watching
+    const status = task.status?.toLowerCase();
     // Seeding means the download itself is complete; the upload is a bonus.
     if      (status === 'finished' || status === 'seeding') done++;
+    else if (onlyExtractionFailed(task))                    notExtracted++;
     else if (status === 'error')                            failed++;
     else if (status === 'paused'   || status === 'stopped')  paused++;
   }
@@ -3550,20 +4413,24 @@ function notifyWatchFinished(tasks) {
 
   // Nothing actually ran to a conclusion: the queue was paused, which the user
   // did themselves a moment ago. Announcing it would be noise.
-  if (done === 0 && failed === 0) return;
+  if (done === 0 && failed === 0 && notExtracted === 0) return;
 
-  const parts = [msg('notifyDoneCount', String(done))];
+  // "0 completed" beside an archive that did arrive would say the opposite.
+  const parts = done > 0 || notExtracted === 0 ? [msg('notifyDoneCount', String(done))] : [];
   if (failed > 0) parts.push(msg('notifyFailedCount', String(failed)));
+  if (notExtracted > 0) parts.push(msg('notifyNotExtractedCount', String(notExtracted)));
   if (paused > 0) parts.push(msg('notifyPausedCount', String(paused)));
 
   // The heading used to say "all downloads finished" over a tally that could
   // read "0 completed · 1 failed".
-  const title = failed === 0 && paused === 0 ? msg('notifyAllDone')
-    : failed === 0 ? msg('notifyWatchResult')
-    : done > 0 ? msg('notifyPartial')
-    : msg('notifyFailed');
+  const title = failed > 0 ? msg(done > 0 ? 'notifyPartial' : 'notifyFailed')
+    : notExtracted > 0 && done === 0 ? msg('notifyExtractFailed')
+    : notExtracted > 0 || paused > 0 ? msg('notifyWatchResult')
+    : msg('notifyAllDone');
 
-  notify('finished', title, parts.join(' · '));
+  const { notifyOnFinished } = await getSettings();
+  const aboutFailures = failed + notExtracted > 0 && (done === 0 || !notifyOnFinished);
+  notify(aboutFailures ? 'failed' : 'finished', title, parts.join(' · '));
 }
 
 /**
@@ -3657,8 +4524,10 @@ async function runPoll() {
       // back is then long gone.
       const signIns = signInsAccepted;
       const { keepaliveEnabled } = await getSettings();
-      if (!keepaliveEnabled && !popupOpen && !outdated()
-          && addsPending === 0 && resumesPending === 0) await apiLogout({ epoch, signIns });
+      if (!keepaliveEnabled && !popupOpen() && !outdated()
+          && addsPending === 0 && resumesPending === 0 && extractions.size === 0) {
+        await apiLogout({ epoch, signIns });
+      }
     }
   } catch (err) {
     // A connection change has ended this watch already. A refused sign-in ends
@@ -3715,20 +4584,12 @@ function setupContextMenus() {
 }
 
 /**
- * Matches text starting with a scheme we can actually hand to Download Station.
- * Deliberately an explicit list rather than a generic `scheme:` pattern, which
- * would treat any "Word: rest of sentence" selection as a link.
+ * What a right-click offers for download: the link itself, or else every link
+ * in the selected text. The selection counts beside an unusable link too — a
+ * mail address, or a script the page runs in place of an address.
  */
-const URI_LIKE = /^(https?|ftps?|sftp|magnet|ed2k|thunder|flashget|qqdl):/i;
-
-/**
- * Pull every link out of a text selection. A selection is very often a whole
- * list of links, so it is split on whitespace rather than treated as one URI —
- * otherwise the entire block would be handed to the NAS as a single task.
- */
-function extractUris(text) {
-  if (!text) return [];
-  return text.split(/\s+/).map(s => s.trim()).filter(s => URI_LIKE.test(s));
+function menuLinks({ linkUrl, selectionText }) {
+  return LINK_START.test(linkUrl ?? '') ? [linkUrl] : linksInText(selectionText);
 }
 
 // The item's visibility is sticky once set, so every onShown must set it
@@ -3739,10 +4600,9 @@ browser.contextMenus.onShown.addListener(async (info) => {
   // to the source page. Context types remain available even without that
   // permission. Validate a withheld selection when the user clicks instead.
   const contexts = info.contexts ?? [];
-  const visible = contexts.includes('link') || !!info.linkUrl
-    || (info.selectionText === undefined
-      ? contexts.includes('selection')
-      : extractUris(info.selectionText).length > 0);
+  const visible = menuLinks(info).length > 0
+    || (contexts.includes('link') && info.linkUrl === undefined)
+    || (contexts.includes('selection') && info.selectionText === undefined);
   browser.contextMenus.update('download-station-add', { visible });
   browser.contextMenus.refresh();
 });
@@ -3792,15 +4652,19 @@ async function offerNasAccessFromContextMenu(result, epoch, windowId) {
 // to wake up. `announce` because a right-click has no window to report into.
 browser.contextMenus.onClicked.addListener((info, tab) => {
   if (info.menuItemId !== 'download-station-add') return;
-  const uris = info.linkUrl ? [info.linkUrl] : extractUris(info.selectionText);
-  if (uris.length === 0) return;
-  return enqueueAdd(async epoch => {
+  const links = menuLinks(info);
+  if (links.length === 0) {
+    // Only where Firefox had not shown us the address before the click.
+    if (info.linkUrl) notify('failed', msg('notifyFailed'), msg('linkUnsupported'));
+    return;
+  }
+  return addFromPage(links, uris => enqueueAdd(async epoch => {
     const result = uris.length === 1
       ? await addDownloadTask(uris[0], { announce: true, epoch })
       : await addDownloadTasksBulk(uris, undefined, { announce: true, epoch });
     await offerNasAccessFromContextMenu(result, epoch, tab?.windowId);
     return result;
-  }).catch(err => {
+  })).catch(err => {
     notify('failed', msg('notifyFailed'), err?.message ?? String(err));
   });
 });
@@ -3853,8 +4717,133 @@ function respondWith(promise, sendResponse, uncertain) {
     }));
 }
 
-browser.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+const BOOLEAN_OPTIONS = new Set(['autoCaptureMagnets', 'keepaliveEnabled', 'notificationsEnabled',
+  'notifyOnAdded', 'notifyOnFailed', 'notifyOnFinished', 'extractArchives']);
+const STATUS_OPTIONS = new Set(['active', 'failed', 'waiting', 'paused', 'finished']);
+const recordValue = value => value !== null && typeof value === 'object' && !Array.isArray(value);
+const revisionValue = value => Number.isSafeInteger(value) && value >= 0;
+const optionalValue = (value, valid) => value === undefined || valid(value);
+const stringValue = value => typeof value === 'string';
+const taskIdValue = value => typeof value === 'string' && value.length > 0 && !/[,\u0000-\u001f\u007f]/.test(value);
+
+function connectionValue(value) {
+  return recordValue(value) && Object.entries(value).every(([key, item]) => {
+    if (!CONNECTION_KEYS.includes(key)) return false;
+    if (key === 'protocol') return item === 'http' || item === 'https';
+    if (key === 'port') return (typeof item === 'string' || typeof item === 'number')
+      && /^\d+$/.test(String(item)) && Number(item) >= 1 && Number(item) <= 65535;
+    return typeof item === 'string';
+  });
+}
+
+function settingsOptionsValue(value) {
+  return recordValue(value) && Object.entries(value).every(([key, item]) => {
+    if (BOOLEAN_OPTIONS.has(key)) return typeof item === 'boolean';
+    if (key === 'defaultDestination') return typeof item === 'string';
+    if (key === 'refreshInterval') return Number.isInteger(item) && item >= 0 && item <= 3600;
+    if (key === 'tasksPerPage') return [10, 25, 50, 100].includes(item);
+    if (key === 'sortBy') return ['status', 'added', 'name', 'progress', 'size'].includes(item);
+    if (key === 'sortDir') return item === 'asc' || item === 'desc';
+    if (key === 'startTab') return ['add', 'tasks', 'settings'].includes(item);
+    if (key === 'statusOrder') return Array.isArray(item) && item.length === STATUS_OPTIONS.size
+      && new Set(item).size === item.length && item.every(status => STATUS_OPTIONS.has(status));
+    return false;
+  });
+}
+
+/** Content scripts may query capture and submit magnets, never change the NAS or its tasks. */
+function validRuntimeMessage(message, sender) {
+  if (!recordValue(message) || typeof message.action !== 'string') return false;
+  const ownView = typeof sender?.url === 'string' && sender.url.startsWith(browser.runtime.getURL(''));
+  const contentView = typeof sender?.url === 'string' && /^https?:\/\//i.test(sender.url);
+  const keys = allowed => Object.keys(message).every(key => key === 'action' || allowed.includes(key));
+  if (message.action === ACTIONS.GET_MAGNET_CAPTURE_STATE) return (ownView || contentView) && keys([]);
+  if (message.action === ACTIONS.MAGNET_CLICKED) return (ownView || contentView) && keys(['url'])
+    && typeof message.url === 'string' && /^magnet:/i.test(message.url.trim());
+  if (!ownView) return false;
   switch (message.action) {
+    case ACTIONS.GET_STATUS:
+    case ACTIONS.LIST_TASKS:
+    case ACTIONS.CONSUME_SETUP_FLAG:
+      return keys([]);
+    case ACTIONS.CANCEL_FOLDER_REQUEST:
+      return keys(['requestId', 'connection']) && typeof message.requestId === 'string'
+        && message.requestId.length > 0 && message.requestId.length <= 200
+        && optionalValue(message.connection, stringValue);
+    case ACTIONS.LIST_FOLDERS:
+      return keys(['path', 'connection', 'requestId']) && typeof message.path === 'string'
+        && typeof message.connection === 'string' && optionalValue(message.requestId,
+          value => typeof value === 'string' && value.length > 0 && value.length <= 200);
+    case ACTIONS.QUEUE_MAGNET_PREFERENCE:
+      return keys(['enabled']) && typeof message.enabled === 'boolean';
+    case ACTIONS.ADD_DESTINATION_DRAFT:
+    case ACTIONS.CONNECTION_DRAFT:
+    case ACTIONS.DESTINATION_DRAFT:
+      return keys(['operation', 'draft', 'revision', 'connection']); // shape checked by the handler below
+    case ACTIONS.SETTINGS_UPDATED:
+      return keys(['connection', 'options', 'signOut', 'reset', 'draftRevision', 'destDraftRevision',
+        'addDestinationDraftRevision', 'destinationConnection'])
+        && optionalValue(message.connection, connectionValue)
+        && optionalValue(message.options, settingsOptionsValue)
+        && ['signOut', 'reset'].every(key => optionalValue(message[key], value => typeof value === 'boolean'))
+        && ['draftRevision', 'destDraftRevision', 'addDestinationDraftRevision'].every(key => optionalValue(message[key], revisionValue))
+        && optionalValue(message.destinationConnection, stringValue);
+    case ACTIONS.TEST_CONNECTION:
+      return keys(['otpCode', 'connection', 'connectionVersion', 'connectionSnapshot'])
+        && optionalValue(message.otpCode, stringValue) && optionalValue(message.connection, stringValue)
+        && optionalValue(message.connectionVersion, revisionValue)
+        && optionalValue(message.connectionSnapshot, connectionValue);
+    case ACTIONS.ADD_TASKS_BULK:
+      return keys(['urls', 'unzipPassword', 'connection', 'destination', 'addDestinationDraftRevision'])
+        && Array.isArray(message.urls) && message.urls.length > 0
+        && message.urls.every(value => typeof value === 'string' && value.trim().length > 0)
+        && optionalValue(message.connection, stringValue) && optionalValue(message.unzipPassword, stringValue)
+        && optionalValue(message.destination, stringValue)
+        && optionalValue(message.addDestinationDraftRevision, revisionValue);
+    case ACTIONS.PAUSE_TASK:
+    case ACTIONS.RESUME_TASK:
+    case ACTIONS.DELETE_TASK:
+    case ACTIONS.RETRY_TASK:
+      return keys(['id', 'uri', 'destination', 'unzipPassword', 'connection']) && taskIdValue(message.id)
+        && typeof message.connection === 'string' && optionalValue(message.uri, stringValue)
+        && optionalValue(message.destination, stringValue) && optionalValue(message.unzipPassword, stringValue);
+    case ACTIONS.EXTRACT_ARCHIVE:
+      return keys(['id', 'password', 'connection']) && taskIdValue(message.id)
+        && typeof message.connection === 'string' && typeof message.password === 'string';
+    case ACTIONS.PAUSE_ALL:
+    case ACTIONS.RESUME_ALL:
+    case ACTIONS.DELETE_ALL:
+    case ACTIONS.CLEAR_COMPLETED:
+      return keys(['connection']) && typeof message.connection === 'string';
+    default:
+      return false;
+  }
+}
+
+browser.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+  if (!validRuntimeMessage(message, _sender)) {
+    sendResponse({ success: false, ok: false, accepted: false, error: { message: msg('extensionError') } });
+    return false;
+  }
+  switch (message.action) {
+    case ACTIONS.ADD_DESTINATION_DRAFT: {
+      const ownView = typeof _sender.url === 'string'
+        && _sender.url.startsWith(browser.runtime.getURL(''));
+      const valid = message.operation === 'read'
+        || (message.operation === 'clear' && Number.isSafeInteger(message.revision) && message.revision >= 0
+          && (message.connection === undefined || typeof message.connection === 'string'))
+        || (message.operation === 'write' && message.draft && typeof message.draft === 'object'
+          && ['default', 'nas', 'custom'].includes(message.draft.mode)
+          && typeof message.draft.path === 'string' && typeof message.draft.connection === 'string'
+          && Object.keys(message.draft).every(key => ['mode', 'path', 'connection'].includes(key)));
+      if (!ownView || !valid) {
+        sendResponse({ ok: false, error: { message: msg('extensionError') } });
+        return false;
+      }
+      respondWith(updateAddDestinationDraft(message), sendResponse);
+      return true;
+    }
+
     case ACTIONS.CONNECTION_DRAFT:
     case ACTIONS.DESTINATION_DRAFT: {
       const ownView = typeof _sender.url === 'string'
@@ -3892,15 +4881,17 @@ browser.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     // Like the context menu: a click on a page, one link, no window of its own.
     case ACTIONS.MAGNET_CLICKED:
       respondWith(
-        enqueueAdd(async epoch => {
+        addFromPage([message.url], ([url]) => enqueueAdd(async epoch => {
           // A click may reach us before its tab receives a revocation notice,
           // or wait in this queue while capture is turned off. No notification
           // is needed for capture that is currently inactive.
           if (!(await getMagnetCaptureState()).enabled) {
             return { success: false, magnetCaptureDisabled: true };
           }
-          return addDownloadTask(message.url, { announce: true, epoch });
-        }),
+          return addDownloadTask(url, { announce: true, epoch });
+        // The outcome may be that of a whole selection this link was part of.
+        })).then(result => (result?.failedUrls && !result.failedUrls.includes(message.url)
+          ? { success: true } : result)),
         sendResponse, 'notifyUncertain',
       );
       return true;
@@ -3909,15 +4900,41 @@ browser.runtime.onMessage.addListener((message, _sender, sendResponse) => {
       // Read now, with the connection this add is about still configured — not
       // when its outcome is written, by which time the password it was refused
       // over may already have been corrected. See readConnectionVersion.
-      const version = readConnectionVersion();
+      const reading = readConnectionVersion();
+      const { connection, destination, addDestinationDraftRevision } = message;
       respondWith(
-        exclusiveAdd(async epoch => recordForPopup(
-          await addDownloadTasksBulk(message.urls, message.unzipPassword,
-            { epoch, connection: message.connection }), message.connection, await version)),
+        exclusiveAdd(async epoch => {
+          const version = await reading;
+          const onProgress = (added, urls) => noteUnfinishedAdd(
+            { added, urls, connection, version, addDestinationDraftRevision });
+          await onProgress(0, message.urls);
+          try {
+            return await recordForPopup(
+              await addDownloadTasksBulk(message.urls, message.unzipPassword,
+                { epoch, connection, destination, onProgress }),
+              connection, version, addDestinationDraftRevision);
+          } finally {
+            await browser.storage.session.remove('unfinishedAdd');
+          }
+        }),
         sendResponse, 'notifyUncertain',
       );
       return true;
     }
+
+    case ACTIONS.LIST_FOLDERS:
+      if (typeof _sender.url !== 'string' || !_sender.url.startsWith(browser.runtime.getURL(''))
+          || typeof message.connection !== 'string' || typeof message.path !== 'string') {
+        sendResponse({ success: false, error: { message: msg('folderInvalidPath') } });
+        return false;
+      }
+      respondWith(listFoldersForView(message, _sender), sendResponse);
+      return true;
+
+    case ACTIONS.CANCEL_FOLDER_REQUEST:
+      folderRequests.get(folderRequestKey(_sender, message.requestId))?.controller.abort();
+      sendResponse({ ok: true });
+      return false;
 
     case ACTIONS.LIST_TASKS: {
       // Taken before asking: a list that was on its way while the connection
@@ -3968,6 +4985,11 @@ browser.runtime.onMessage.addListener((message, _sender, sendResponse) => {
             })),
         sendResponse, 'notifyUncertain',
       );
+      return true;
+
+    case ACTIONS.EXTRACT_ARCHIVE:
+      respondWith(taskActionEpoch(message.connection)
+        .then(epoch => extractArchive(message.id, message.password, epoch)), sendResponse);
       return true;
 
     case ACTIONS.PAUSE_ALL:

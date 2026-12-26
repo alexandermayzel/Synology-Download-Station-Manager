@@ -38,6 +38,8 @@ const ACTIONS = Object.freeze({
 
   // Reading
   LIST_TASKS:         'listTasks',
+  LIST_FOLDERS:       'listFolders',
+  CANCEL_FOLDER_REQUEST: 'cancelFolderRequest',
   GET_STATUS:         'getStatus',
   CONSUME_SETUP_FLAG: 'consumeSetupFlag',
 
@@ -46,6 +48,7 @@ const ACTIONS = Object.freeze({
   PAUSE_TASK:         'pauseTask',
   RESUME_TASK:        'resumeTask',
   RETRY_TASK:         'retryTask',
+  EXTRACT_ARCHIVE:    'extractArchive',
   DELETE_TASK:        'deleteTask',
 
   // Acting on many
@@ -59,6 +62,7 @@ const ACTIONS = Object.freeze({
   SETTINGS_UPDATED:   'settingsUpdated',
   CONNECTION_DRAFT:   'connectionDraft',
   DESTINATION_DRAFT:  'destinationDraft',
+  ADD_DESTINATION_DRAFT: 'addDestinationDraft',
   QUEUE_MAGNET_PREFERENCE: 'queueMagnetPreference',
 });
 
@@ -155,6 +159,23 @@ function connectionKey(settings) {
   return JSON.stringify([settings.protocol, settings.host, String(settings.port), settings.username]);
 }
 
+/**
+ * A download folder as the NAS expects it, without outer slashes, or null when
+ * it cannot name one. Empty stays empty: that is the NAS's own default.
+ *
+ * Shared because the popup saves the path and the background sends it. With the
+ * check on the sending side only, Settings confirmed a folder that every later
+ * add then refused.
+ */
+function normalizeDestinationPath(value) {
+  if (typeof value !== 'string') return null;
+  if (value === '') return '';
+  const path = value.replace(/^\/+|\/+$/g, '');
+  const usable = path.trim() && !/[\\\u0000-\u001f\u007f]/.test(path)
+    && path.split('/').every(part => part && part !== '.' && part !== '..');
+  return usable ? path : null;
+}
+
 /** DSM may return numeric fields as JSON strings. */
 function nonNegativeNumber(value) {
   const number = Number(value);
@@ -179,8 +200,7 @@ const WORKING_STATUSES = Object.freeze([
  * card gets the button, the background decides which tasks "Pause all" covers,
  * and the two had drifted apart — a task waiting on a file host was picked up
  * by the bulk action but had no button of its own.
- */
-/**
+ *
  * `seeding` belongs here even though it is not in WORKING_STATUSES above. The
  * two lists answer different questions: that one asks whether a download is
  * still going somewhere, and seeding never ends on its own, so waiting for it
@@ -202,4 +222,103 @@ function canResumeTask(status) {
 
 function isWorkingTask(task) {
   return WORKING_STATUSES.includes(task?.status?.toLowerCase());
+}
+
+/** The snake_case token the API gives for a failure (Appendix B of the guide). */
+function failureDetail(task) {
+  return task?.status_extra?.error_detail || task?.status_extra?.err_detail || null;
+}
+
+/** The file arrived and only unpacking it did not work. DSM calls that "error" too. */
+function onlyExtractionFailed(task) {
+  return task?.status?.toLowerCase() === 'error'
+    && String(failureDetail(task)).startsWith('extract_failed');
+}
+
+/**
+ * Whether unpacking the archive already on the NAS can still work. Not for a
+ * damaged one: that has to be downloaded again.
+ */
+function canExtractAgain(task) {
+  return onlyExtractionFailed(task) && failureDetail(task) !== 'extract_failed_invalid_archive';
+}
+
+/** Tells a task from a later one with the same id, without keeping its name. */
+const createdAt = task => String(task?.additional?.detail?.create_time ?? '');
+
+/** Whether `record` says that this task's archive has been unpacked since. */
+function wasExtracted(task, record) {
+  return onlyExtractionFailed(task) && Object.hasOwn(record.tasks, task.id)
+    && record.tasks[task.id] === createdAt(task);
+}
+
+/**
+ * The task list with those tasks as what they are: finished. File Station did
+ * the unpacking, Download Station never hears of it, and DSM goes on listing
+ * them as failed.
+ */
+function showExtracted(tasks, record, connection) {
+  if (!record || record.connection !== connection) return tasks;
+  return tasks.map(task => (wasExtracted(task, record)
+    ? { ...task, status: 'finished', status_extra: null } : task));
+}
+
+/**
+ * The link types Download Station takes. An explicit list rather than a generic
+ * `scheme:` pattern, which would treat any "Word: rest of sentence" as a link.
+ */
+const LINK_SCHEME = '(?:https?|ftps?|sftp|magnet|ed2k|thunder|flashget|qqdl):';
+const LINK_START = new RegExp(`^${LINK_SCHEME}(?://)?[^\\s/]`, 'i');
+/** Quotation marks around a link are never part of it, and an apostrophe hardly ever. */
+const LINK_QUOTES = '"\'`“”„«»‚‘’';
+/** Where one link ends and the next begins, with at most a bracket or quote in between. */
+const LINK_BOUNDARY = new RegExp(
+  `(?:[\\s,;]+|\\]\\()(?=[<([{${LINK_QUOTES}]*${LINK_SCHEME})`, 'i');
+/** A link inside running text — but not one nested in the address of another. */
+const LINK_IN_TEXT = new RegExp(`(?<![a-z0-9+.%/=-])${LINK_SCHEME}[^\\s<>"\`“”„«»]+`, 'gi');
+
+/**
+ * Take off what the text around a link added to it: quotes, the given
+ * punctuation and a bracket that was opened before the link. A bracket the link
+ * opened itself stays, as in ".../Name_(2024)".
+ */
+function trimLink(text, punctuation) {
+  let link = text.trim().replace(new RegExp(`^[<([{${LINK_QUOTES}]+`), '');
+  const count = char => link.split(char).length - 1;
+  for (;;) {
+    const last = link.slice(-1);
+    const opener = { ')': '(', ']': '[', '}': '{', '>': '<' }[last];
+    const added = opener ? count(last) > count(opener)
+      : last !== '' && (LINK_QUOTES.includes(last) || punctuation.includes(last));
+    if (!added) return link;
+    link = link.slice(0, -1).trimEnd();
+  }
+}
+
+/** Every link in a stretch of ordinary text, such as a selection on a page. */
+function linksInText(text) {
+  const links = (String(text ?? '').match(LINK_IN_TEXT) ?? [])
+    .flatMap(match => match.split(LINK_BOUNDARY))
+    .map(link => trimLink(link, '.,;:!?…'))
+    .filter(link => LINK_START.test(link));
+  return [...new Set(links)];
+}
+
+/**
+ * The links in a list that has one per line, each only once.
+ *
+ * More forgiving than one line, one link: several on a line are taken apart,
+ * and numbering or a title in front is left out. A line is only ever divided
+ * where the next link begins, because a magnet link copied by hand may contain
+ * spaces. A line without any known link type is passed on as it is — it is for
+ * the NAS to refuse, not for a link to vanish from the list without a word.
+ */
+function linksInList(text) {
+  const links = String(text ?? '').split(/\r?\n/).flatMap(line => {
+    const found = line.split(LINK_BOUNDARY)
+      .map(part => trimLink(part, '.,;'))
+      .filter(part => LINK_START.test(part));
+    return found.length ? found : [line.trim()];
+  });
+  return [...new Set(links.filter(Boolean))];
 }

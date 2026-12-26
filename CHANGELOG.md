@@ -3,6 +3,49 @@
 All notable changes to this extension are documented here.
 This project follows [Semantic Versioning](https://semver.org/).
 
+## [1.1.7] — 2026-12-26
+
+### Security
+
+- Internal messages are accepted only with a verified sender and valid content.
+  The script on web pages can only query magnet capture and hand over magnet
+  links.
+
+### Added
+
+- Choose the destination folder for each add: browse the NAS's shared folders or
+  enter a path. *Settings* offers the same for the default folder. Browsing
+  needs File Station access, but no additional Firefox permissions.
+- If only unpacking an archive failed, the task says *Extraction failed*.
+  *Retry* then asks for the archive password, and the NAS unpacks the archive it
+  already has instead of downloading it again. This needs File Station access.
+- Paste a complete NAS address into *Host*, and protocol and port are filled in.
+
+### Fixed
+
+- Long link lists are added completely, even if the NAS takes more than 30
+  seconds to answer.
+- Links clicked or listed twice are added only once.
+- Links in brackets or quotes, links followed by punctuation and several links
+  on one line are recognised. Magnet links may contain commas.
+- Error messages say what to check, for example if an address redirects,
+  Download Station is not running or a password has expired.
+- Sessions that end after a network change are renewed, and switching to another
+  NAS takes effect at once.
+- Notifications about failed downloads follow their own switch.
+- Bulk actions such as *Pause all* leave out tasks that are still busy and say
+  how many.
+- Invalid NAS addresses and folder paths are refused before saving.
+- If a magnet link cannot be handed over, the page shows a message with a
+  copyable link.
+- *Tasks* refreshes every time it is opened, and an open popup stays signed in.
+- Progress shows 100 % only once everything has been downloaded.
+
+### Changed
+
+- With magnet capture off, web pages cause no background activity.
+- Transfer speeds use the number format of the interface language.
+
 ## [1.1.6] — 2026-09-23
 
 ### Added
@@ -473,6 +516,7 @@ same licence (MPL-2.0), with its own extension ID and version numbering.
 - Adaptive polling that stops on its own, and an optional session keepalive
   that is off by default so the NAS's disks can hibernate.
 
+[1.1.7]: https://github.com/alexandermayzel/Synology-Download-Station-Manager/compare/v1.1.6...v1.1.7
 [1.1.6]: https://github.com/alexandermayzel/Synology-Download-Station-Manager/compare/v1.1.4...v1.1.6
 [1.1.4]: https://github.com/alexandermayzel/Synology-Download-Station-Manager/compare/v1.1.3...v1.1.4
 [1.1.3]: https://github.com/alexandermayzel/Synology-Download-Station-Manager/compare/v1.1.2...v1.1.3

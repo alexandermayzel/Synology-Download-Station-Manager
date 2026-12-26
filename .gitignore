@@ -16,3 +16,7 @@ desktop.ini
 .idea/
 # Written by Electron when the regression tests run on VS Code's own runtime
 debug.log
+
+# Development dependencies and browser-test output
+node_modules/
+test-results/

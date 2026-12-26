@@ -38,8 +38,8 @@ Add-on…* → pick `manifest.json`. Survives until Firefox closes and needs no
 signing. After an edit press *Reload* on that same page; automatic reloading is
 what `web-ext run` is for.
 
-**For the upcoming 1.1.6 release:** Firefox must allow access to the configured
-NAS address. If access is missing or has been revoked, use **Allow NAS access**
+**Access to the NAS:** Firefox must allow access to the configured NAS
+address. If access is missing or has been revoked, use **Allow NAS access**
 under **Settings → Connection**. Its message explains why access is needed.
 Save new connection details first; the access button applies to the saved NAS.
 The button closes the toolbar popup so Firefox's own permission dialog is
@@ -74,14 +74,19 @@ cannot; the setting exists there but is ignored.
 
 ### Adding downloads
 
-- **Paste a list of links**, one per line. Lists longer than 50 are split
+- **Paste a list of links**, one per line. Several links on one line are taken
+  apart, brackets, quotes and punctuation around a link are left out, and a link
+  listed twice is sent once. Lists longer than 50 are split
   automatically — Download Station rejects more than 50 URIs per call. Links the
   NAS confirmed are removed from the box; refused ones stay, marked and with the
   reason. A link whose outcome could not be established stays as well, so check
-  the task list before sending that one again.
+  the task list before sending that one again. After a timeout, a download sent
+  to a chosen folder is confirmed only by a task in that folder. With the NAS's
+  own default folder, the link alone decides.
 - **Right-click any link** → *Download with Download Station*. Works on selected
   text as well, for sites that fake links with JavaScript, and picks out
-  **every** link in a multi-line selection rather than just the first.
+  **every** link in a multi-line selection rather than just the first. On a mail
+  address or a script link, the links in the selected text are offered instead.
   The menu remains available without website access. In that case, selected
   text can only be checked for links after clicking; ordinary text is ignored.
 - **Torrent and NZB files** by their link — right-click it and the NAS fetches
@@ -92,7 +97,12 @@ cannot; the setting exists there but is ignored.
   and SVG graphics on HTTP and HTTPS pages. Off by default; if website access
   is missing, the switch saves your choice and asks Firefox for permission.
   Approval activates capture automatically, even if the popup has closed.
-  Local `file:` pages are outside its scope.
+  Local `file:` pages are outside its scope. A failed handoff shows a dismissible
+  message on the page, with the reason if known and a copyable link. If delivery is unconfirmed, check
+  Download Station before trying again. Only when capture is explicitly inactive
+  does the message offer opening the link with another application; nothing is
+  resent automatically. With capture off, loading a page does not wake the
+  background to query capture status.
 - **The list survives** a closed popup, so links can be collected across several
   visits. Cleared after a successful add, by *Clear list*, or when Firefox
   closes.
@@ -101,10 +111,14 @@ cannot; the setting exists there but is ignored.
   again after the result is displayed, even if the popup was closed and
   reopened in the meantime; the downloads themselves can keep running.
 - **Archive password** — optional field, sent as `unzip_password` with each task.
-- **Links containing a comma** are turned down with a reason rather than sent.
-  The API separates links with commas, so one address would arrive as two. This
-  holds for every route in: the list, a right-click, a magnet link and *Retry* —
-  and the retry checks before it deletes the task it is replacing.
+- **Clicked twice, added once.** A link picked on a page that is already on its
+  way, or was added within the last three seconds, is not added again. One that
+  failed can be sent again at once.
+- **Web addresses containing a comma** are turned down with a reason rather than
+  sent. The API separates links with commas, so one address would arrive as two.
+  This holds for the list, a right-click and *Retry* — and the retry checks
+  before it deletes the task it is replacing. In magnet links a comma is sent as
+  `%2C`, which means the same there.
 
 ### Watching and managing
 
@@ -112,15 +126,22 @@ cannot; the setting exists there but is ignored.
   Finished — plus sorting and pagination at 10/25/50/100.
 - **Per task:** pause, resume, retry, remove — 24×24 px targets, the minimum
   WCAG 2.2 sets for a pointer. **In bulk:** pause all, resume all, clear
-  finished, delete all.
+  finished, delete all. Actions already in progress remain protected when the
+  list refreshes, preventing overlapping commands on the same task. Bulk actions
+  leave those tasks out and say how many. Retry checks the destination folder
+  before it removes the failed task, and looks for the new one in the task list
+  if the NAS does not answer.
 - **Live progress**, transfer rates per task and total throughput. While an
   archive is unpacked the bar shows the extraction, not the already-full
-  download.
+  download. If only unpacking failed, the task says *Extraction failed* instead
+  of *Failed*, and *Retry* unpacks the archive that is already there — see
+  [Extracting again](#extracting-again-with-another-password).
 - **Toolbar badge** with the number of running downloads.
 - **Three tabs** — *Add*, *Tasks*, *Settings* — so the task list gets the popup's
   full height. The house icon on each tab picks which one the popup opens on.
+  Returning to *Tasks* refreshes it once, including after the queue went idle.
 - **A notification when the queue runs dry**, with what became of the downloads
-  that were being watched: completed, failed, paused.
+  that were being watched: completed, failed, not extracted, paused.
 
 Task results remain tied to the NAS that received the action. If the connection
 changes while Resume is finishing, its follow-up monitoring cannot start on the
@@ -130,9 +151,11 @@ new NAS, even when only some tasks were resumed successfully.
 
 - **Readable errors.** Every documented API error code and all 26 failure reasons
   from the Web API guide's Appendix B are translated — "wrong archive password",
-  "volume is full" instead of a bare number.
+  "volume is full" instead of a bare number. If Download Station is missing or
+  stopped, the message says so. Bulk actions name the downloads concerned.
 - **API auto-discovery** via `SYNO.API.Info` (DSM 6 and 7+), capped at the
-  versions this extension knows.
+  versions this extension knows. If the NAS offers no compatible version, the
+  extension reports that explicitly instead of attempting an unsupported one.
 - **Adaptive polling.** A background check follows an added download to
   completion once a minute, then stops by itself.
 - **Two-factor authentication** — enter the code once; the browser is registered
@@ -202,13 +225,16 @@ All settings live in the popup's **Settings** tab.
 
 | Field | Notes |
 |---|---|
-| Protocol | `https` (port 5001) or `http` (port 5000) |
-| Host | IP, hostname or DDNS name of the NAS. IPv6 accepts both `fd00::1` and `[fd00::1]`; enter the port separately. **Not** `localhost` — that points at your own computer |
-| Port | DSM web port |
+| Protocol | `https` (port 5001) or `http` (port 5000). Changing it changes the port too, as long as that is DSM's own |
+| Host | IP, hostname or DDNS name of the NAS. A complete address such as `https://nas.local:5001/` can be pasted; it is divided into protocol, host and port. IPv6 accepts both `fd00::1` and `[fd00::1]`. **Not** `localhost` — that points at your own computer |
+| Port | DSM web port. For a pasted `https://` or `http://` address without one, 443 or 80 |
 | Username / Password | The DSM account from the section above |
 
 Saved by its own button, not while typing. The Credentials block folds away on
-save and stays however you leave it after that.
+save and stays however you leave it after that. An invalid host or port is
+rejected before replacing the saved connection. Save failures are shown in the
+affected settings section; failed option changes are restored or remain clearly
+unsaved rather than silently appearing to have taken effect.
 
 Firefox's website permission is separate from the DSM account permissions.
 **Save and test connection** saves the entered details before testing access.
@@ -225,7 +251,7 @@ host is not limited to the DSM port.
 
 | Option | Default | Notes |
 |---|---|---|
-| Default destination | *(empty)* | Applied on Enter or its own save button. See [Destination folder](#destination-folder) |
+| Default destination | *(empty)* | Browse saves a selected folder directly; manual edits use Save or Enter. See [Destination folder](#destination-folder) |
 | Auto-capture magnet links | **off** | Your choice stays saved; capture is active only while Firefox allows access to HTTP and HTTPS websites |
 | Enter archive password | **off** | Shows the archive-password field. Extraction itself is set in DSM — see [Automatic extraction](#automatic-extraction-happens-on-the-nas) |
 
@@ -239,7 +265,7 @@ host is not limited to the DSM port.
 
 | Option | Default | Notes |
 |---|---|---|
-| Task refresh interval | 10 s | 3 / 10 / 30 seconds, or manual. Runs only while tasks are active. For 30 seconds after an add, the list refreshes every 3 seconds whatever this says, *Manual only* included |
+| Task refresh interval | 10 s | 3 / 10 / 30 seconds, or manual. Periodic refresh runs only while tasks are active. Opening the Tasks tab refreshes once. For 30 seconds after an add, the list refreshes every 3 seconds whatever this says, *Manual only* included |
 | Tasks per page | 10 | 10 / 25 / 50 / 100 |
 | Sort tasks by | By status | Plus a drag-to-reorder status priority, by default Active → Failed → Waiting → Paused → Finished |
 
@@ -260,23 +286,56 @@ again once Firefox has been closed.
 
 ### Destination folder
 
-Leave it empty to use the folder configured on the NAS itself (*DSM → Download
+In *Settings*, leave the default destination empty to use the folder configured
+on the NAS itself (*DSM → Download
 Station → Settings → General*). Filled in, the value is a path that **starts with
 the name of the shared folder and carries no leading slash** —
 `downloads/series`, not `/downloads/series` and not `/volume1/downloads/series`.
 
-Unlike the other options it is not applied as you type: it takes effect on Enter
-or its save button, which stays highlighted while the field differs from what is
-stored. Saving uses the value entered at that moment; edits made while the save
-is finishing remain an unsaved draft. Two errors point here — **406**, neither
-the NAS nor the extension has a destination set, and **403**, the folder is
-missing or the account cannot see it.
+The button beside the field normally reads *Browse…*. Selecting a folder in
+its dialog saves the default immediately. If you edit the path in the field,
+the same button changes to *Save*; click it or press Enter to apply the edit.
+Returning to the stored value changes the button back to *Browse…*. Saving uses
+the value entered at that moment; edits made while the save is finishing remain
+an unsaved draft.
+
+A path that cannot name a folder — one with backslashes, empty segments, `.` or
+`..` — is refused when saving. If an earlier version stored such a path, the
+setting says so, and downloads relying on it stop with the same hint until it is
+corrected. Two errors point here as well — **406**, neither the NAS nor the
+extension has a destination set, and **403**, the folder is missing or the
+account cannot see it.
+
+The *Add* tab shows the current destination as text in a compact row, with
+*Browse…* beside it. The archive-password field stays below that row, leaving
+the remaining height for the links. Open the dialog
+to browse NAS shared folders and subfolders, enter a path, or return to the
+saved default or the NAS default. The choice applies to the links being added
+and does not change the default in Settings.
+
+The dialog starts at the current folder. If File Station refuses that folder, the
+shared folders are shown instead. Only shared folders the account can write to
+are listed. A NAS that does not answer is reported without a second attempt. Closing the dialog or changing folders cancels the abandoned
+listing so it does not continue fetching additional pages in the background.
+
+Browsing requires File Station access for the configured DSM account, in
+addition to permission to access the folders. The extension signs in to File
+Station separately with the saved account, the first time you browse. If DSM
+refuses that sign-in, it is not repeated: the existing Download Station session
+is used instead, until Firefox restarts or the connection changes. Both are
+signed out together.
+No additional Firefox permissions are needed. If browsing is
+unavailable, you can still enter a path or use a default folder. Downloading
+into the selected folder requires write permission on the NAS.
 
 ### What notifications cannot be switched off
 
-The three switches cover downloads: added, failed, finished. **Sign-in failures**
-and **destination folder problems** (errors 402, 403, 406, 407, plus 105 when the
-account may not use Download Station) get through regardless — they break *every*
+The three switches cover downloads: added, failed, finished. The closing notice
+follows the *failed* switch when nothing but failures is left to report, or when
+*finished* is off. **Sign-in failures**,
+**destination folder problems** (errors 402, 403, 406, 407, plus 105 when the
+account may not use Download Station) and **a wrong address** — one that
+redirects, or where no DSM answers — get through regardless: they break *every*
 download rather than one, and suppressed, a right-click would simply appear to do
 nothing. A link the NAS could not fetch is not in that list; silencing those is
 what the switches are for.
@@ -322,12 +381,43 @@ The archive password is a different matter. It travels with the task as
 Password List afterwards and is tried on later archives. The extension does not
 save the archive password in browser storage.
 
+### Extracting again with another password
+
+Downloading a file again only to unpack it takes time and leaves a second copy
+named `(1)` on the NAS. So for a task that says *Extraction failed*, *Retry* opens
+a dialog with a password field, and File Station unpacks the archive already in
+the destination folder.
+
+- The files go into a **subfolder named after the archive**. Files of the same
+  name in that subfolder are replaced, nothing outside it is touched.
+- Archives in several parts start from the first part, whichever part you picked.
+- Afterwards the task is listed as *Finished*, together with those of the other
+  parts, and *Clear finished* removes it like any other. **The archive itself
+  stays.** DSM's own list goes on calling the task failed, because Download
+  Station does not hear of what File Station unpacked.
+- The dialog closes as soon as you confirm. The task shows the progress, and the
+  result appears above the list, or as a notification if the popup is closed.
+  After a wrong password, *Retry* asks for it again.
+- Sometimes DSM only says that extracting failed, not that the password was wrong.
+  The dialog opens then as well, and extracting again gives the exact reason.
+- The same button helps after a full volume or an exceeded quota, once there is
+  space again; the password may then stay empty.
+- A damaged archive is the exception: there *Retry* downloads it again.
+
+This needs File Station access and write permission on the destination folder. If
+the NAS stops answering while it is unpacking, the extension says that the result
+is open; check the destination folder before trying again.
+
 ### Where credentials are stored
 
-Protocol, host, port, username, password and the destination folder live in
+Protocol, host, port, username, password and the saved default destination live in
 `browser.storage.local` — this profile only, **not** synced, **not encrypted**.
 Anyone who can read your Firefox profile can read them, which is why a dedicated
 least-privilege DSM account is the recommendation.
+
+For tasks that were [extracted again](#extracting-again-with-another-password),
+their number and creation time are kept there too, without file names, until the
+task is gone or another NAS or account is set up.
 
 They have to persist: DSM sessions expire, and the extension signs in again on
 its own when the poll alarm fires or you send a download from the context menu —
@@ -341,10 +431,13 @@ The following temporary data is cleared automatically:
 |---|---|---|
 | Unsaved connection details | `storage.session` | Firefox closes |
 | An unsaved destination folder | `storage.session` | Firefox closes |
+| The unanswered links of an add in progress | `storage.session` | the add is over, or has been reported as interrupted |
+| Destination chosen for pending links | `storage.session` | all links are added successfully, the list is cleared, the NAS or account changes, or Firefox closes |
 | The pending link list | `storage.session` | Firefox closes |
 | Connection diagnostic panel | `storage.session` | anything answers at that address again, or Firefox closes |
 | Failed queued magnet-preference save | `storage.session` | the preference is saved successfully, settings are reset, or Firefox closes |
-| The archive password | memory only, for this popup and any submission still running | the popup closes and any submission in progress has finished |
+| The archive password | memory only, for this popup and any submission or extraction still running | the popup closes and whatever is in progress has finished |
+| Which tasks are being extracted, and how far | `storage.session` | the extraction is over, or Firefox closes |
 
 The drafts exist because Firefox closes the popup the moment you click anything
 outside it — reaching for a password manager's toolbar button included.
@@ -369,7 +462,10 @@ outright or simply left hanging, and it can be half a minute before the NAS
 answers at all. Rather than report that as a failure, a request times out after
 8 seconds and is quietly tried again — four attempts in total, ten seconds
 apart — showing nothing beyond "Connecting…" in the header. An answer that says *no* — wrong password, missing folder — is never
-repeated and appears at once.
+repeated and appears at once. The same goes for an address that redirects, which
+usually means DSM wants HTTPS, and for one where something other than DSM
+answers. Redirects are never followed, because the password or the session id
+would go along.
 
 A sign-in carrying a two-factor code is the exception: one attempt, 25 seconds,
 and never repeated. A code is good for one use, and the NAS may have accepted it
@@ -389,7 +485,11 @@ is not sent automatically to the new NAS.
 **Then the add itself.** One attempt, and by now the NAS should be awake. The
 create gets 25 seconds plus 300 milliseconds per link in the batch. That is
 sized for a Download Station that is busy rather than asleep; it is a budget,
-not a guarantee that the answer arrives inside it.
+not a guarantee that the answer arrives inside it. Firefox stops an extension's
+background after 30 idle seconds, and waiting for the NAS counts as idle, so the
+extension keeps it awake until the add is over. Should it be stopped all the
+same, the next start reports how many links were confirmed and leaves the others
+in the list to be checked. Nothing is resent.
 
 **Afterwards, if the add went unanswered.** A browser network error cannot tell
 us whether the request reached the NAS, and a missing or unreadable response does
@@ -455,7 +555,7 @@ progress bar ends is printed as a percentage beside it anyway.
 
 Sessions are released when the connection details change, and when polling
 finishes with keepalive off — but not while the popup is open, and not while an
-add or a resume is still running. The session those hold on to is kept, and
+add, a resume or an extraction is still running. The session those hold on to is kept, and
 closing the popup afterwards does not release it either: nothing goes looking
 for it again. A Manifest V3 extension cannot reliably run code as the browser
 shuts down, so a session still open at that moment — for any of these reasons —
@@ -590,8 +690,8 @@ the background leaves it to be found.
 
 ### What leaves the browser
 
-Your DSM user name, password and two-factor code, and the links you hand over,
-are sent to the NAS you configured — and nowhere else. There is no telemetry, no
+Your DSM user name, password and two-factor code, archive passwords, and the
+links you hand over are sent to the NAS you configured — and nowhere else. There is no telemetry, no
 analytics and no third-party endpoint, and nothing reaches the author. Mozilla
 counts a transmission of that kind as data collection, so `manifest.json`
 declares `authenticationInfo` for the credentials and `websiteContent` for the
@@ -608,7 +708,8 @@ say *only to your own NAS*, which is why it is said here.
 manifest.json          Extension manifest (Manifest V3, Firefox)
 LICENSE                Mozilla Public License 2.0
 CHANGELOG.md           Release history
-actions.js             Message names shared by popup and background
+actions.js             Message names, defaults and link recognition shared by
+                       popup and background
 background.js          API calls, session handling, context menu, alarms
 content.js             Magnet-link click interceptor
 _locales/<lang>/       Translations (en, de, es, fr, pt_BR, ru)
@@ -618,7 +719,10 @@ popup/
   popup.css            Styles (CSS custom properties, Firefox panel look)
 icons/                 Extension icons
 fonts/                 Outfit (bundled, no external requests) and its OFL.txt
-tests/                 Regression tests (development only)
+tests/                 Regression and Firefox UI tests (development only)
+package.json           Development check commands and dependencies
+package-lock.json      Locked development dependencies
+web-ext.config.cjs     Firefox lint and package exclusions
 ```
 
 The extension itself is under the Mozilla Public License 2.0 (`LICENSE`). The
@@ -627,21 +731,39 @@ SIL Open Font License 1.1, whose full text ships beside it as `fonts/OFL.txt`.
 The OFL asks for exactly that whenever the font travels with something else.
 
 No build step: extension scripts ship as written. For AMO, package
-`manifest.json`, `actions.js`, `background.js`, `content.js`, `LICENSE`, and the
+`manifest.json`, `actions.js`, `background.js`, `content.js`, `LICENSE`,
+`README.md`, `CHANGELOG.md`, and the
 `popup`, `_locales`, `icons` and `fonts` directories, with `manifest.json` at the
 archive root. Tests and submission notes are not part of the extension.
 
-Run the regression tests with Node.js 18 or newer:
+Development checks require **Node.js 22.12 or newer**, npm and an installed
+Firefox. Install the locked development dependencies once, then run:
 
 ```sh
-node --test tests/regression.test.cjs
+npm ci
+npm test
+npm run lint
+npm run test:firefox
 ```
 
-They use simulated browser storage, popup controls and NAS responses. No NAS
-credentials or network access are required. Test the packaged extension in
-Firefox with a NAS as well before publishing a release.
+`npm test` runs the regression suites with simulated browser storage, popup
+controls and NAS responses. `npm run lint` checks the extension with Mozilla's
+`web-ext`, including compatibility with the Firefox minimum version declared
+in the manifest. `npm run test:firefox` launches an isolated Firefox session,
+loads the extension temporarily and exercises it against a local simulated NAS.
+Set `FIREFOX_BIN` to the Firefox executable if it is not found automatically.
+`npm run check` runs all three checks in order. The tests do not require real
+NAS credentials; installing dependencies requires registry access.
 
-For 1.1.6, test both a fresh installation and an update from the 1.1.5 rollback.
+The npm dependencies are development tools only. The add-on itself still ships
+as source without a build step or runtime dependencies. The release ZIP contains
+the 22 files described above; exclude `node_modules`, tests, package files,
+tool configuration and submission notes.
+
+Temporary add-on tests do not verify a real NAS or signed-package installation.
+Test the packaged extension in Firefox with a NAS before publishing a release.
+
+For 1.1.7, test both a fresh installation and an update from 1.1.6.
 Check the state Firefox actually grants on installation; temporary add-on
 loading alone is not a substitute for testing the signed package. With NAS
 access withheld or revoked, automatic requests must show the permission error
@@ -677,8 +799,11 @@ not use the new NAS. Also press Enter twice while an OTP submission is pending,
 and check that a delayed access-check result cannot block a newer grant.
 
 **APIs used:** `SYNO.API.Info` (discovery) · `SYNO.API.Auth` (login incl.
-`otp_code` and device token, logout) · `SYNO.DownloadStation.Task` (list, create,
-pause, resume, delete). Total throughput is added up from the task list rather than asked
+`otp_code` and device token, logout; one session each for Download Station and
+File Station) · `SYNO.DownloadStation.Task` (list, create,
+pause, resume, delete) · `SYNO.FileStation.List` (shared folders and subfolders
+when browsing destinations, and finding an archive to extract again) ·
+`SYNO.FileStation.Extract` (only when extracting again). Total throughput is added up from the task list rather than asked
 for separately, which is one fewer request per refresh.
 
 Reference: [Synology Download Station Web API guide](https://global.download.synology.com/download/Document/Software/DeveloperGuide/Package/DownloadStation/All/enu/Synology_Download_Station_Web_API.pdf)

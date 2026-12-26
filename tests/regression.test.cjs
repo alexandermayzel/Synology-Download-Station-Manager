@@ -1,339 +1,1091 @@
-/* Run with: node --test tests/regression.test.cjs
- *
- * Without a Node installation, VS Code's own runtime does the job:
- *   $env:ELECTRON_RUN_AS_NODE = "1"
- *   & "$env:LOCALAPPDATA\Programs\Microsoft VS Code\Code.exe" tests\regression.test.cjs
- *
- * Values crossing back from the vm context carry that context's prototypes, so
- * deepEqual on them needs `plain()` — assert/strict compares prototypes too.
- */
+/* Run all suites with: node --test tests/*.test.cjs */
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
+const { root, read, scripts, defaults, apis, response, success, deferred, plain, until, event, matchPattern, makeBrowser, domStub, background, popup } = require('./harness.cjs');
 
-const root = path.resolve(__dirname, '..');
-const read = file => fs.readFileSync(path.join(root, file), 'utf8');
-const scripts = { actions: read('actions.js'), background: read('background.js'),
-  popup: read('popup/popup.js') };
-const defaults = { protocol: 'https', host: 'old-nas.example', port: 5001,
-  username: 'test-user', password: 'test-password', keepaliveEnabled: false };
-const apis = { authPath: 'auth.cgi', authVersion: 7, taskPath: 'DownloadStation/task.cgi', taskVersion: 3 };
-const response = data => ({ ok: true, status: 200, json: async () => data });
-const success = () => response({ success: true });
-const deferred = () => {
-  let resolve, reject;
-  const promise = new Promise((yes, no) => { resolve = yes; reject = no; });
-  return { promise, resolve, reject };
-};
-const plain = value => JSON.parse(JSON.stringify(value));
-/** Let pending work run until `ready()` holds. The harness has no real clock to wait on. */
-const until = async (ready, turns = 1000) => {
-  for (let turn = 0; !ready(); turn++) {
-    if (turn === turns) throw new Error('condition never became true');
-    await new Promise(resolve => setImmediate(resolve));
+test('uncertain adds are confirmed in their requested destination, or by link alone when none was requested', async () => {
+  const uri = 'https://download.example/same-file.zip';
+  for (const route of ['bulk', 'single']) for (const match of ['same', 'other', 'missing', 'nas-default']) {
+    const target = match === 'nas-default' ? '' : 'downloads/new-folder';
+    const h = await background(async (_url, options) => {
+      const method = options.body?.get('method');
+      if (method === 'create') throw new TypeError('Create response lost');
+      if (method === 'list') return response({ success: true, data: { tasks: [{ id: 'existing',
+        status: 'downloading', additional: { detail: { uri,
+          ...(match === 'missing' ? {} : { destination: match === 'same' ? '/downloads/new-folder/' : 'downloads/old-folder' }),
+        } },
+      }] } });
+      return success();
+    }, { local: { defaultDestination: target }, session: { bulkDraft: uri } });
+    const result = route === 'bulk' ? await h.send({ action: 'addTasksBulk', urls: [uri],
+      destination: target, connection: h.connection }) : await h.evaluate(`addDownloadTask(${JSON.stringify(uri)})`);
+    // Without a folder of our own there is nothing to compare: the link decides.
+    const confirmed = match === 'same' || match === 'nas-default';
+    assert.equal(result.success, confirmed, `${route}/${match}`);
+    assert.equal(result.deliveryUnknown, match === 'missing', `${route}/${match}`);
+    if (route === 'bulk') assert.equal(h.data.session.bulkDraft, confirmed ? '' : uri);
+    assert.equal(h.requests.filter(request => request.body.method === 'create').length, 1);
   }
+});
+
+test('API discovery refuses incompatible ranges without falling back or sending credentials', async () => {
+  for (const info of [{ minVersion: 8, maxVersion: 10 }, { minVersion: 4, maxVersion: 3 },
+    { minVersion: 0, maxVersion: 7 }, { minVersion: 1, maxVersion: 'bad' }]) {
+    const h = await background(async () => response({ success: true, data: {
+      'SYNO.API.Auth': { path: 'auth.cgi', ...info },
+      'SYNO.DownloadStation.Task': { path: 'DownloadStation/task.cgi', minVersion: 1, maxVersion: 3 },
+    } }), { session: { sid: null, apiPaths: null } });
+    const result = await h.send({ action: 'testConnection' });
+    assert.equal(result.success, false);
+    assert.match(result.error.message, /apiVersionUnsupported/);
+    assert.equal(h.requests.length, 1, 'discovery must stop before login');
+  }
+  const h = await background();
+  assert.equal(h.evaluate('pickVersion({ minVersion: 2, maxVersion: 10 }, 7, 3)'), 7);
+  assert.throws(() => h.evaluate('pickVersion({ minVersion: 1, maxVersion: 2 }, 3, 3, 3)'), /apiVersionUnsupported/);
+});
+
+test('cancelling a folder listing aborts its read without issuing another page or recording a NAS failure', async () => {
+  const started = deferred();
+  let pageReads = 0;
+  const h = await background(async (_url, options) => {
+    if (options.body?.get('api') === 'SYNO.API.Info') return response({ success: true,
+      data: { 'SYNO.FileStation.List': { path: 'entry.cgi', minVersion: 1, maxVersion: 2 } } });
+    pageReads++;
+    started.resolve();
+    return new Promise((resolve, reject) => {
+      options.signal.addEventListener('abort', () => reject(new Error('Read cancelled')), { once: true });
+    });
+  }, { session: { folderSid: 'folder-sid' } });
+  const listing = h.send({ action: 'listFolders', path: '', connection: h.connection, requestId: 'view-1/read-1' });
+  await started.promise;
+  const foreign = await new Promise(resolve => h.browser.runtime.onMessage.emit(
+    { action: 'cancelFolderRequest', requestId: 'view-1/read-1' }, { url: 'https://page.example/' }, resolve));
+  assert.equal(foreign.ok, false);
+  assert.equal(h.evaluate('folderRequests.size'), 1);
+  await h.send({ action: 'cancelFolderRequest', requestId: 'view-1/read-1' });
+  assert.equal((await listing).cancelled, true);
+  assert.equal(pageReads, 1);
+  assert.equal(h.evaluate('folderRequests.size'), 0);
+  assert.equal(h.data.session.connectionProblem, undefined);
+});
+
+test('folder cancellations are scoped to their extension document and never cancel a newer request', async () => {
+  const gates = [deferred(), deferred()];
+  let reads = 0;
+  const h = await background(async (_url, options) => {
+    if (options.body?.get('api') === 'SYNO.API.Info') return response({ success: true,
+      data: { 'SYNO.FileStation.List': { path: 'entry.cgi' } } });
+    return gates[reads++].promise;
+  }, { session: { folderSid: 'folder-sid' } });
+  const send = (documentId, message) => new Promise(resolve => h.browser.runtime.onMessage.emit(message,
+    { url: h.browser.runtime.getURL('popup/popup.html'), documentId }, resolve));
+  const message = { action: 'listFolders', path: '', connection: h.connection, requestId: 'shared-id' };
+  const first = send('first', message), second = send('second', message);
+  await until(() => reads === 2);
+  await send('first', { action: 'cancelFolderRequest', requestId: 'shared-id' });
+  gates[0].resolve(response({ success: true, data: { shares: [], total: 0 } }));
+  gates[1].resolve(response({ success: true, data: { shares: [], total: 0 } }));
+  assert.equal((await first).cancelled, true);
+  assert.equal((await second).success, true);
+  assert.equal(h.evaluate('folderRequests.size'), 0);
+});
+
+test('closing a popup aborts only its folder read while another extension view remains open', async () => {
+  for (const firstClosed of [0, 1]) {
+    const reads = new Map();
+    const h = await background(async (_url, options) => {
+      if (options.body?.get('api') === 'SYNO.API.Info') return response({ success: true,
+        data: { 'SYNO.FileStation.List': { path: 'entry.cgi' } } });
+      const path = options.body.get('folder_path');
+      return new Promise((resolve, reject) => {
+        reads.set(path, { resolve, signal: options.signal });
+        options.signal.addEventListener('abort', () => reject(new Error('Closed view cancelled its read')), { once: true });
+      });
+    }, { session: { folderSid: 'folder-sid' } });
+    const views = [popup(h), popup(h, { view: 'tab' })];
+    const paths = ['/First', '/Second'];
+    const prefixes = views.map(view => view.evaluate('folderRequestPrefix'));
+    const listing = paths.map((path, index) => h.send({ action: 'listFolders', path,
+      connection: h.connection, requestId: `${prefixes[index]}-1` }));
+    await until(() => reads.size === 2);
+    const foreign = h.browser.runtime.connect({ name: `popup:${prefixes[firstClosed]}`,
+      sender: { url: 'https://page.example/' } });
+    foreign.onDisconnect.emit();
+    assert.equal(reads.get(paths[firstClosed]).signal.aborted, false, 'a content port cannot cancel extension reads');
+    views[firstClosed].window.close();
+    assert.equal((await listing[firstClosed]).cancelled, true);
+    assert.equal(h.evaluate('popupOpen()'), true);
+    assert.equal(reads.get(paths[1 - firstClosed]).signal.aborted, false);
+    reads.get(paths[1 - firstClosed]).resolve(response({ success: true, data: { files: [], total: 0 } }));
+    assert.equal((await listing[1 - firstClosed]).success, true);
+    assert.equal(h.evaluate('folderRequests.size'), 0);
+    views[1 - firstClosed].window.close();
+    assert.equal(h.evaluate('popupOpen()'), false);
+    assert.equal(h.data.session.connectionProblem, undefined);
+  }
+});
+
+test('runtime message validation rejects privileged content calls and malformed payloads before traffic or writes', async () => {
+  const h = await background();
+  for (const message of [
+    { action: 'settingsUpdated', options: { defaultDestination: 'attacker' } },
+    { action: 'testConnection' }, { action: 'listTasks' },
+    { action: 'deleteAll', connection: h.connection },
+    { action: 'deleteTask', id: 'task-1', connection: h.connection },
+    { action: 'addTasksBulk', urls: ['https://download.example/a'] },
+    { action: 'connectionDraft', operation: 'read' },
+  ]) {
+    const result = await new Promise(resolve => h.browser.runtime.onMessage.emit(message,
+      { url: 'https://page.example/' }, resolve));
+    assert.equal(result.success, false, message.action);
+  }
+  for (const message of [null, [], {}, { action: 'not-an-action' },
+    { action: 'magnetClicked', url: 'https://download.example/a' },
+    { action: 'getMagnetCaptureState', unexpected: true },
+    { action: 'addTasksBulk', urls: 'https://download.example/a' },
+    { action: 'addTasksBulk', urls: [42] },
+    { action: 'deleteTask', id: 'a,b', connection: h.connection },
+    { action: 'settingsUpdated', options: { notificationsEnabled: 'yes' } },
+    { action: 'settingsUpdated', options: { deviceToken: 'injected' } },
+    { action: 'settingsUpdated', connection: { protocol: 'ftp' } },
+    { action: 'settingsUpdated', connection: { keepaliveEnabled: true } },
+    { action: 'settingsUpdated', connection: { port: ['5001'] } },
+    { action: 'settingsUpdated', options: { refreshInterval: -1 } },
+  ]) assert.equal((await h.send(message)).ok, false, JSON.stringify(message));
+  assert.equal(h.requests.length, 0);
+  assert.equal(h.writes.length, 0);
+});
+
+test('task locks reject duplicate or conflicting writes until the first action finishes', async () => {
+  const started = deferred(), gate = deferred();
+  const h = await background(async (_url, options) => {
+    const method = options.body?.get('method');
+    if (method === 'pause') { started.resolve(); return gate.promise; }
+    return response({ success: true, data: [{ id: 'task-1', error: 0 }] });
+  });
+  const pausing = h.send({ action: 'pauseTask', id: 'task-1', connection: h.connection });
+  await started.promise;
+  for (const action of ['pauseTask', 'resumeTask', 'deleteTask', 'retryTask']) {
+    const result = await h.send({ action, id: 'task-1', connection: h.connection, uri: 'https://download.example/a' });
+    assert.equal(result.busy, true, action);
+    assert.equal(result.error.message, 'taskActionInProgress');
+  }
+  assert.equal(h.requests.length, 1);
+  gate.resolve(response({ success: true, data: [{ id: 'task-1', error: 0 }] }));
+  assert.equal((await pausing).success, true);
+  assert.equal((await h.send({ action: 'deleteTask', id: 'task-1', connection: h.connection })).success, true);
+  assert.equal(h.evaluate('pendingTaskActions.size'), 0);
+});
+
+test('bulk actions leave out a busy task, act on the rest and say what was skipped', async () => {
+  for (const [action, method, status] of [['pauseAll', 'pause', 'downloading'], ['resumeAll', 'resume', 'paused'],
+    ['deleteAll', 'delete', 'downloading'], ['clearCompleted', 'delete', 'finished']]) {
+    const started = deferred(), gate = deferred();
+    const tasks = ['busy', 'a', 'b'].map(id => ({ id, status }));
+    const h = await background(async (_url, options) => {
+      const sent = options.body?.get('method'), ids = options.body?.get('id')?.split(',') ?? [];
+      if (sent === 'list') return response({ success: true, data: { tasks } });
+      if (ids.length === 1 && ids[0] === 'busy') { started.resolve(); await gate.promise; }
+      return response({ success: true, data: ids.map(id => ({ id, error: 0 })) });
+    });
+    const single = h.send({ action: 'pauseTask', id: 'busy', connection: h.connection });
+    await started.promise;
+    const result = await h.send({ action, connection: h.connection });
+    assert.equal(result.affected, 2, action);
+    assert.equal(result.skipped, 1, action);
+    assert.equal(result.success, false, 'a skipped task must not look handled');
+    assert.equal(result.error.message, 'taskActionsSkipped:1', action);
+    assert.equal(h.requests.filter(r => r.body.method === method).at(-1).body.id, 'a,b', action);
+    gate.resolve();
+    assert.equal((await single).success, true);
+    const later = await h.send({ action, connection: h.connection });
+    assert.equal(later.affected, 3, `${action} covers the task again once it is free`);
+    assert.equal(later.success, true);
+    assert.equal(h.evaluate('pendingTaskActions.size'), 0);
+  }
+});
+
+test('a retry whose folder cannot be used is refused while the original task still stands', async () => {
+  const uri = 'https://download.example/file.zip';
+  for (const [saved, destination, message] of [['downloads//films', '', 'defaultDestinationInvalid'],
+    ['downloads\\films', undefined, 'defaultDestinationInvalid'], ['downloads', 'video/../other', 'folderInvalidPath']]) {
+    const h = await background(success, { local: { defaultDestination: saved }, session: { bulkDraft: '' } });
+    const result = await h.send({ action: 'retryTask', id: 'failed', uri, destination, connection: h.connection });
+    assert.equal(result.success, false);
+    assert.equal(result.error.message, message);
+    assert.equal(h.requests.length, 0, 'neither a delete nor a create may go out');
+    assert.equal(h.data.session.bulkDraft, '', 'the task still holds its link');
+  }
+  // A folder of its own is used whatever the saved default looks like.
+  const h = await background(async (_url, options) => options.body?.get('method') === 'delete'
+    ? response({ success: true, data: [{ id: 'failed', error: 0 }] }) : success(),
+  { local: { defaultDestination: 'downloads//films' } });
+  const result = await h.send({ action: 'retryTask', id: 'failed', uri, destination: 'video/New', connection: h.connection });
+  assert.equal(result.success, true);
+  assert.equal(h.requests.find(r => r.body.method === 'create').body.destination, 'video/New');
+});
+
+test('a stored default folder no download can use is named as the cause on every way in', async () => {
+  const url = 'magnet:?xt=urn:btih:abc';
+  const h = await background(success, { local: { defaultDestination: 'downloads\\films', autoCaptureMagnets: true } });
+  const bulk = await h.send({ action: 'addTasksBulk', urls: [url], connection: h.connection });
+  assert.equal(bulk.errorMessage, 'defaultDestinationInvalid');
+  assert.deepEqual(plain(bulk.failedUrls), [url]);
+  assert.equal((await h.send({ action: 'magnetClicked', url })).error.message, 'defaultDestinationInvalid');
+  assert.equal(h.requests.length, 0);
+  const chosen = await h.send({ action: 'addTasksBulk', urls: [url], destination: 'video', connection: h.connection });
+  assert.equal(chosen.success, true, 'a folder chosen for this add does not depend on the default');
+});
+
+test('a refused magnet hands the page a readable reason, not only a code', async () => {
+  for (const code of [401, 403]) {
+    const h = await background(async (_url, options) => options.body?.get('method') === 'create'
+      ? response({ success: false, error: { code } }) : success(),
+    { local: { autoCaptureMagnets: true, notificationsEnabled: false, defaultDestination: 'downloads' } });
+    const result = await h.send({ action: 'magnetClicked', url: 'magnet:?xt=urn:btih:abc' });
+    assert.equal(result.success, false);
+    assert.equal(result.error.code, code);
+    assert.match(result.error.message, new RegExp(`errTask${code}`));
+  }
+});
+
+test('only a folder File Station itself refused is reported as such', async () => {
+  const listing = async (reply, path) => {
+    const h = await background(async (_url, options) => {
+      const body = options.body;
+      if (body?.get('api') === 'SYNO.API.Info') return response({ success: true, data: {
+        'SYNO.FileStation.List': { path: 'entry.cgi', minVersion: 1, maxVersion: 2 } } });
+      if (body?.get('method') === 'login') return response({ success: true, data: { sid: 'fresh' } });
+      return response(reply);
+    });
+    return h.send({ action: 'listFolders', path, connection: h.connection });
+  };
+  const refusal = code => ({ success: false, error: { code } });
+  assert.equal((await listing(refusal(408), '/downloads/Gone')).folderRefused, true);
+  assert.equal((await listing(refusal(408), '')).folderRefused, false, 'there is nothing left to fall back to');
+  assert.equal((await listing(refusal(119), '/downloads/Films')).folderRefused, false, 'a session problem is not about the folder');
+});
+
+test('folder browsing discovers File Station lazily and lists shares and only immediate subfolders', async () => {
+  const h = await background(async (_url, options) => {
+    const body = options.body;
+    if (body?.get('api') === 'SYNO.API.Info') {
+      assert.equal(body.get('query'), 'SYNO.FileStation.List');
+      return response({ success: true, data: { 'SYNO.FileStation.List': {
+        path: 'entry.cgi', minVersion: 1, maxVersion: 2,
+      } } });
+    }
+    if (body?.get('method') === 'list_share') return response({ success: true, data: {
+      shares: [{ name: 'Downloads', path: '/Downloads' }, { name: 'Media', path: '/Media' }], total: 2,
+    } });
+    if (body?.get('api') === 'SYNO.FileStation.List') {
+      assert.equal(body.get('folder_path'), '/Media');
+      assert.equal(body.get('filetype'), 'dir');
+      return response({ success: true, data: { files: [
+        { name: 'Videos & TV', path: '/Media/Videos & TV', isdir: true },
+        { name: 'file.txt', path: '/Media/file.txt', isdir: false },
+        { name: 'outside', path: '/Other/outside', isdir: true },
+        { name: 'Music', path: '/Media/Music', isdir: true },
+      ], total: 4 } });
+    }
+    return success();
+  }, { session: { folderSid: 'folder-sid' } });
+  assert.equal(h.requests.length, 0, 'ordinary startup must not need File Station');
+  const shares = await h.send({ action: 'listFolders', path: '', connection: h.connection });
+  assert.equal(shares.success, true);
+  assert.deepEqual(plain(shares.folders), [{ name: 'Downloads', path: '/Downloads' }, { name: 'Media', path: '/Media' }]);
+  const children = await h.send({ action: 'listFolders', path: '/Media', connection: h.connection });
+  assert.deepEqual(plain(children.folders), [
+    { name: 'Music', path: '/Media/Music' }, { name: 'Videos & TV', path: '/Media/Videos & TV' },
+  ]);
+  assert.equal(h.requests.filter(request => request.body.api === 'SYNO.API.Info').length, 1);
+  for (const request of h.requests) {
+    assert.equal(request.method, 'POST');
+    assert.ok(!request.url.includes('folder-sid'));
+    assert.equal(request.redirect, 'manual');
+    if (request.body.api === 'SYNO.FileStation.List') assert.equal(request.body._sid, 'folder-sid');
+  }
+});
+
+test('folder browsing follows pagination, including a NAS that returns less than the requested page size', async () => {
+  const h = await background(async (_url, options) => {
+    const body = options.body;
+    if (body.get('api') === 'SYNO.API.Info') return response({ success: true,
+      data: { 'SYNO.FileStation.List': { path: 'entry.cgi', minVersion: 1, maxVersion: 2 } } });
+    const offset = Number(body.get('offset'));
+    return response({ success: true, data: { total: '5', files:
+      Array.from({ length: Math.min(2, 5 - offset) }, (_, index) => ({
+        name: `Folder ${offset + index}`, path: `/Media/Folder ${offset + index}`, isdir: true,
+      })) } });
+  }, { session: { folderSid: 'folder-sid' } });
+  const result = await h.send({ action: 'listFolders', path: '/Media', connection: h.connection });
+  assert.equal(result.folders.length, 5);
+  assert.deepEqual(h.requests.filter(r => r.body.api === 'SYNO.FileStation.List').map(r => r.body.offset), ['0', '2', '4']);
+});
+
+test('folder browsing rejects malformed pagination instead of looping or returning a partial list', async () => {
+  for (const emptySecondPage of [false, true]) {
+    const h = await background(async (_url, options) => {
+      const body = options.body;
+      if (body.get('api') === 'SYNO.API.Info') return response({ success: true,
+        data: { 'SYNO.FileStation.List': { path: 'entry.cgi' } } });
+      return response({ success: true, data: { total: 3,
+        shares: emptySecondPage && body.get('offset') === '1' ? [] : [{ name: 'Media', path: '/Media' }] } });
+    }, { session: { folderSid: 'folder-sid' } });
+    const result = await h.send({ action: 'listFolders', path: '', connection: h.connection });
+    assert.equal(result.success, false);
+    assert.match(result.error.message, /folderBrowseFailed/);
+    assert.equal(result.folders, undefined);
+    assert.equal(h.requests.filter(r => r.body.api === 'SYNO.FileStation.List').length, 2);
+  }
+});
+
+test('folder browsing keeps Download Station usable without File Station or its application permission', async () => {
+  for (const denied of [false, true]) {
+    const h = await background(async (_url, options) => {
+      if (options.body?.get('api') === 'SYNO.API.Info') return response({ success: true,
+        data: denied ? { 'SYNO.FileStation.List': { path: 'entry.cgi' } } : {} });
+      if (options.body?.get('api') === 'SYNO.FileStation.List') return response({ success: false, error: { code: 105 } });
+      return success();
+    }, { session: { folderSid: 'folder-sid' } });
+    const listed = await h.send({ action: 'listFolders', path: '', connection: h.connection });
+    assert.equal(listed.success, false);
+    assert.match(listed.error.message, denied ? /folderBrowseFailed:105/ : /folderBrowseUnavailable/);
+    assert.equal(h.data.session.sid, 'old-sid');
+    assert.ok(!h.requests.some(r => r.body.method === 'login'));
+    assert.equal((await h.api.apiAddTaskBatch(['https://download.example/a'])).success, true);
+  }
+});
+
+test('folder browsing renews an expired session once and restarts its listing', async () => {
+  let lists = 0;
+  const h = await background(async (_url, options) => {
+    const body = options.body;
+    if (body?.get('api') === 'SYNO.API.Info') return response({ success: true,
+      data: { 'SYNO.FileStation.List': { path: 'entry.cgi' } } });
+    if (body?.get('method') === 'login') return response({ success: true, data: { sid: 'fresh-sid' } });
+    if (body?.get('api') === 'SYNO.FileStation.List') {
+      if (++lists === 1) return response({ success: false, error: { code: 106 } });
+      assert.equal(body.get('_sid'), 'fresh-sid');
+      return response({ success: true, data: { shares: [{ name: 'Media', path: '/Media' }], total: 1 } });
+    }
+    return success();
+  }, { session: { folderSid: 'folder-sid' } });
+  const result = await h.send({ action: 'listFolders', path: '', connection: h.connection });
+  assert.equal(result.success, true);
+  assert.equal(result.folders[0].path, '/Media');
+  assert.equal(lists, 2);
+  assert.deepEqual(h.requests.filter(r => r.body.method === 'login').map(r => r.body.session), ['FileStation']);
+  assert.equal(h.data.session.sid, 'old-sid', 'the session the downloads run on is left alone');
+  assert.equal(h.data.session.folderSid, 'fresh-sid');
+});
+
+test('folder browsing rejects foreign senders, invalid paths and missing browser permission without traffic', async () => {
+  const h = await background();
+  for (const path of ['relative/path', '/', '/Media/../Other', '/Media/./Other', '/Media\\Other', null]) {
+    const result = await h.send({ action: 'listFolders', path, connection: h.connection });
+    assert.equal(result.success, false, String(path));
+    assert.match(result.error.message, path === null ? /extensionError/ : /folderInvalidPath/);
+  }
+  const foreign = await new Promise(resolve => h.browser.runtime.onMessage.emit(
+    { action: 'listFolders', path: '', connection: h.connection }, { url: 'https://page.example/' }, resolve));
+  assert.equal(foreign.success, false);
+  assert.equal(h.requests.length, 0);
+  const denied = await background(success, { grantedOrigins: [] });
+  const result = await denied.send({ action: 'listFolders', path: '', connection: denied.connection });
+  assert.equal(result.permissionMissing, true);
+  assert.equal(denied.requests.length, 0);
+});
+
+test('folder browsing discards old NAS replies and never sends the next page after a connection change', async () => {
+  for (const changedDuring of ['discovery', 'listing']) {
+    const gate = deferred(), waiting = deferred();
+    const h = await background(async (_url, options) => {
+      const discovery = options.body?.get('api') === 'SYNO.API.Info';
+      if (discovery === (changedDuring === 'discovery')) { waiting.resolve(); await gate.promise; }
+      return response(discovery ? { success: true,
+        data: { 'SYNO.FileStation.List': { path: 'entry.cgi' } } }
+        : { success: true, data: { total: 2, shares: [{ name: 'Secret', path: '/Secret' }] } });
+    }, { session: { folderSid: 'folder-sid' } });
+    const listing = h.send({ action: 'listFolders', path: '', connection: h.connection });
+    await waiting.promise;
+    h.evaluate('++sessionEpoch');
+    gate.resolve();
+    const result = await listing;
+    assert.equal(result.connectionChanged, true);
+    assert.equal(result.folders, undefined);
+    assert.equal(h.requests.length, changedDuring === 'discovery' ? 1 : 2);
+  }
+});
+
+test('folder API discovery refuses endpoints outside webapi before sending a session id', async () => {
+  for (const path of ['../entry.cgi', 'https://other.example/entry.cgi', '//other.example/entry.cgi',
+    'entry.cgi?redirect=other', 'entry.cgi#other', 'FileStation/../../entry.cgi']) {
+    const h = await background(async () => response({ success: true,
+      data: { 'SYNO.FileStation.List': { path } } }), { session: { folderSid: 'folder-sid' } });
+    const result = await h.send({ action: 'listFolders', path: '', connection: h.connection });
+    assert.equal(result.success, false, path);
+    assert.match(result.error.message, /folderBrowseUnavailable/);
+    assert.equal(h.requests.length, 1);
+    assert.equal(h.requests[0].body._sid, undefined);
+  }
+});
+
+test('new downloads distinguish saved, NAS-default and custom folders without changing settings', async () => {
+  for (const [destination, expected] of [[undefined, 'Saved/Default'], ['', undefined],
+    ['/Media/Films & Series', 'Media/Films & Series'], ['Media/Films', 'Media/Films']]) {
+    const h = await background(success, { local: { defaultDestination: 'Saved/Default' } });
+    const result = await h.send({ action: 'addTasksBulk', urls: ['https://download.example/a'],
+      destination, connection: h.connection });
+    assert.equal(result.success, true);
+    assert.equal(h.requests.find(r => r.body.method === 'create').body.destination, expected);
+    assert.equal(h.data.local.defaultDestination, 'Saved/Default');
+  }
+});
+
+test('all batches and itemized retries keep the chosen folder even while the default is edited', async () => {
+  for (const destination of [undefined, '/Media/Chosen', '']) {
+    let creates = 0;
+    const h = await background(async (_url, options) => {
+      if (options.body?.get('method') === 'create') {
+        creates++;
+        h.data.local.defaultDestination = 'New/Default';
+        if (creates === 1) return response({ success: false, error: { code: 400 } });
+      }
+      return success();
+    }, { local: { defaultDestination: 'Saved/Default' } });
+    const result = await h.send({ action: 'addTasksBulk',
+      urls: Array.from({ length: 51 }, (_, index) => `https://download.example/${index}`),
+      destination, connection: h.connection });
+    assert.equal(result.success, true);
+    const requests = h.requests.filter(r => r.body.method === 'create');
+    assert.equal(requests.length, 52, 'one refused batch, fifty individual creates and the final batch');
+    const expected = destination === undefined ? 'Saved/Default' : destination ? 'Media/Chosen' : undefined;
+    assert.ok(requests.every(r => r.body.destination === expected));
+  }
+});
+
+test('invalid custom download folders keep the links and fail before waking or creating', async () => {
+  for (const destination of [null, 1, '/', '/Media/../Other', 'Media\\Other', 'Media//Other']) {
+    const h = await background(success, { session: { bulkDraft: 'https://download.example/a' } });
+    const result = await h.send({ action: 'addTasksBulk', urls: ['https://download.example/a'],
+      destination, connection: h.connection });
+    assert.equal(result.success, false, String(destination));
+    assert.match(result.errorMessage ?? result.error?.message,
+      typeof destination === 'string' ? /folderInvalidPath/ : /extensionError/);
+    assert.equal(h.requests.length, 0);
+    assert.equal(h.data.session.bulkDraft, 'https://download.example/a');
+  }
+});
+
+test('per-add folder drafts return atomic revisions and reject stale clears and foreign writes', async () => {
+  const h = await background();
+  const oldDraft = { mode: 'custom', path: 'Media/Old', connection: h.connection };
+  const newerDraft = { mode: 'nas', path: '', connection: h.connection };
+  const first = await h.send({ action: 'addDestinationDraft', operation: 'write', draft: oldDraft });
+  assert.equal(first.revision, 1);
+  const read = await h.send({ action: 'addDestinationDraft', operation: 'read' });
+  assert.deepEqual(plain(read), { ok: true, revision: first.revision, draft: oldDraft });
+  const second = await h.send({ action: 'addDestinationDraft', operation: 'write', draft: newerDraft });
+  assert.equal(second.revision, 2);
+  const cleared = await h.send({ action: 'addDestinationDraft', operation: 'clear', revision: first.revision });
+  assert.equal(cleared.cleared, false);
+  assert.deepEqual(plain(h.data.session.addDestinationDraft), newerDraft);
+  for (const [message, url] of [
+    [{ operation: 'write', draft: oldDraft }, 'https://page.example/'],
+    [{ operation: 'write', draft: { ...oldDraft, mode: 'unsupported' } }, h.browser.runtime.getURL('popup/popup.html')],
+    [{ operation: 'write', draft: { ...oldDraft, path: null } }, h.browser.runtime.getURL('popup/popup.html')],
+    [{ operation: 'write', draft: { ...oldDraft, extra: true } }, h.browser.runtime.getURL('popup/popup.html')],
+    [{ operation: 'clear', revision: -1 }, h.browser.runtime.getURL('popup/popup.html')],
+  ]) {
+    const result = await new Promise(resolve => h.browser.runtime.onMessage.emit(
+      { action: 'addDestinationDraft', ...message }, { url }, resolve));
+    assert.equal(result.ok, false);
+    assert.deepEqual(plain(h.data.session.addDestinationDraft), newerDraft);
+    assert.equal(h.data.session.addDestinationDraftRevision, 2);
+  }
+  const latest = await h.send({ action: 'addDestinationDraft', operation: 'clear', revision: second.revision });
+  assert.equal(latest.cleared, true);
+  assert.equal(latest.revision, 3);
+  assert.equal(h.data.session.addDestinationDraft, undefined);
+});
+
+test('a successful add retires its folder draft after the popup closes but preserves a newer choice', async () => {
+  for (const newDraft of [false, true]) {
+    const creating = deferred(), reply = deferred();
+    const h = await background(async (_url, options) => {
+      if (options.body?.get('method') === 'create') { creating.resolve(); return reply.promise; }
+      return success();
+    });
+    const oldDraft = { mode: 'custom', path: 'Media/Submitted', connection: h.connection };
+    const snapshot = await h.send({ action: 'addDestinationDraft', operation: 'write', draft: oldDraft });
+    const p = popup(h);
+    const add = h.send({ action: 'addTasksBulk', urls: ['https://download.example/a'],
+      destination: oldDraft.path, connection: h.connection, addDestinationDraftRevision: snapshot.revision });
+    await creating.promise;
+    p.window.close();
+    const newerDraft = { mode: 'custom', path: 'Media/Next', connection: h.connection };
+    if (newDraft) await h.send({ action: 'addDestinationDraft', operation: 'write', draft: newerDraft });
+    reply.resolve(success());
+    const result = await add;
+    assert.equal(result.success, true);
+    assert.equal(result.addDestinationDraftRevision, snapshot.revision);
+    assert.equal(h.data.session.lastAdd.addDestinationDraftRevision, snapshot.revision);
+    if (newDraft) assert.deepEqual(plain(h.data.session.addDestinationDraft), newerDraft);
+    else assert.equal(h.data.session.addDestinationDraft, undefined);
+  }
+});
+
+test('a failed add keeps its folder selection and success cannot clear another connection at the same revision', async () => {
+  const h = await background(async (_url, options) => options.body?.get('method') === 'create'
+    ? response({ success: false, error: { code: 403 } }) : success());
+  const draft = { mode: 'custom', path: 'Media/Submitted', connection: h.connection };
+  const snapshot = await h.send({ action: 'addDestinationDraft', operation: 'write', draft });
+  const result = await h.send({ action: 'addTasksBulk', urls: ['https://download.example/a'],
+    destination: draft.path, connection: h.connection, addDestinationDraftRevision: snapshot.revision });
+  assert.equal(result.success, false);
+  assert.deepEqual(plain(h.data.session.addDestinationDraft), draft);
+  await h.api.recordForPopup({ success: true, failedUrls: [] }, 'another-connection', null, snapshot.revision);
+  assert.deepEqual(plain(h.data.session.addDestinationDraft), draft);
+});
+
+test('per-add folder writes wait for checked removal and survive it when their view closes', async () => {
+  const h = await background();
+  const oldDraft = { mode: 'custom', path: 'Media/Old', connection: h.connection };
+  const newerDraft = { mode: 'custom', path: 'Media/New', connection: h.connection };
+  const snapshot = await h.send({ action: 'addDestinationDraft', operation: 'write', draft: oldDraft });
+  const gate = deferred(), started = deferred(), remove = h.browser.storage.session.remove;
+  h.browser.storage.session.remove = async keys => {
+    if (keys === 'addDestinationDraft') { started.resolve(); await gate.promise; }
+    return remove(keys);
+  };
+  const clearing = h.send({ action: 'addDestinationDraft', operation: 'clear', revision: snapshot.revision });
+  await started.promise;
+  const writing = h.send({ action: 'addDestinationDraft', operation: 'write', draft: newerDraft });
+  gate.resolve();
+  await Promise.all([clearing, writing]);
+  assert.deepEqual(plain(h.data.session.addDestinationDraft), newerDraft);
+  assert.equal(h.data.session.addDestinationDraftRevision, snapshot.revision + 2);
+});
+
+test('reset and connection changes retire only the per-add folder draft they started with', async () => {
+  for (const kind of ['reset', 'signOut', 'connection']) {
+    for (const newDraft of [false, true]) {
+      const h = await background();
+      const oldDraft = { mode: 'custom', path: 'Media/Old', connection: h.connection };
+      await h.send({ action: 'addDestinationDraft', operation: 'write', draft: oldDraft });
+      const gate = deferred(), started = deferred();
+      const queued = h.evaluate('queueSettingsWrite')(async () => { started.resolve(); await gate.promise; });
+      await started.promise;
+      const change = kind === 'connection' ? { connection: { ...defaults, host: 'new-nas.example' } } : { [kind]: true };
+      const updating = h.send({ action: 'settingsUpdated', ...change });
+      // The write queue is paused, but the independent folder queue has already
+      // captured which selection this change is allowed to retire.
+      const newerDraft = { mode: 'custom', path: 'Media/New', connection: h.connection };
+      if (newDraft) await h.send({ action: 'addDestinationDraft', operation: 'write', draft: newerDraft });
+      gate.resolve();
+      await Promise.all([queued, updating]);
+      if (newDraft) assert.deepEqual(plain(h.data.session.addDestinationDraft), newerDraft, kind);
+      else assert.equal(h.data.session.addDestinationDraft, undefined, kind);
+    }
+  }
+});
+
+async function destinationPopup(h) {
+  const p = popup(h);
+  // Keep the picker children so tests can operate its real folder buttons.
+  const list = p.nodes.get('folderList');
+  list.children = [];
+  list.replaceChildren = (...children) => { list.children = children; };
+  list.appendChild = child => { list.children.push(child); };
+  const dialog = p.nodes.get('folderDialog');
+  dialog.showModal = () => { dialog.open = true; };
+  dialog.close = () => { dialog.open = false; };
+  await p.evaluate('loadSettings()');
+  await p.api.loadDraft();
+  p.api.setAddBusy(false);
+  return p;
+}
+
+const folderResponse = (path = '') => response({ success: true, data: path
+  ? { total: 1, files: [{ name: 'Films & Serien', path: `${path}/Films & Serien`, isdir: true }] }
+  : { total: 1, shares: [{ name: '<b>Downloads & Ä</b>', path: '/downloads', isdir: true }] } });
+const destinationFetch = async (_url, options) => {
+  const body = options.body;
+  if (body?.get('method') === 'login') return response({ success: true, data: { sid: 'folder-sid' } });
+  if (body?.get('api') === 'SYNO.API.Info') return response({ success: true, data: {
+    'SYNO.FileStation.List': { path: 'entry.cgi', minVersion: 1, maxVersion: 2 },
+  } });
+  if (body?.get('api') === 'SYNO.FileStation.List') return folderResponse(body.get('folder_path') || '');
+  return response({ success: true, data: { tasks: [] } });
 };
 
-function event() {
-  const listeners = new Set();
-  return { addListener: fn => listeners.add(fn), removeListener: fn => listeners.delete(fn),
-    emit: (...args) => [...listeners].map(fn => fn(...args)) };
+async function chooseDestination(p, mode, path = '') {
+  await p.nodes.get('btnBrowseAddDestination').listeners.click();
+  if (mode === 'default') return p.nodes.get('btnFolderDefault').listeners.click();
+  if (mode === 'nas') return p.nodes.get('btnFolderNasDefault').listeners.click();
+  p.nodes.get('folderManualPath').value = path;
+  p.nodes.get('folderManualPath').listeners.input();
+  return p.nodes.get('btnFolderSelect').listeners.click();
 }
 
-/**
- * A match pattern as Firefox applies it — including what it cannot express.
- *
- * The host is compared against the hostname, so a pattern carrying a port
- * matches nothing at all (bug 1362809). That is not a shortcut here: it is the
- * trap itself, and a harness that waved filters through let a listener which
- * could never fire look perfectly healthy.
- */
-function matchPattern(pattern, url) {
-  const parts = /^(\*|https?):\/\/(\*|(?:\*\.)?[^/]+)(\/.*)$/.exec(pattern);
-  if (!parts) return false;
-  let target;
-  try { target = new URL(url); } catch { return false; }
-  const [, scheme, host, path] = parts;
-  if (scheme !== '*' && `${scheme}:` !== target.protocol) return false;
-  if (host !== '*' && host !== target.hostname) return false;
-  const escaped = path.split('*').map(bit => bit.replace(/[.+?^${}()|[\]\\]/g, '\\$&')).join('.*');
-  return new RegExp(`^${escaped}$`).test(target.pathname + target.search);
-}
+test('folder picker navigates NAS folders as text and selects only a per-add destination', async () => {
+  const h = await background(destinationFetch, { local: { defaultDestination: 'saved/default' } });
+  const p = await destinationPopup(h);
+  await p.nodes.get('btnBrowseAddDestination').listeners.click();
+  await p.nodes.get('btnFolderShares').listeners.click();
+  const list = p.nodes.get('folderList');
+  assert.equal(p.nodes.get('folderDialog').open, true);
+  assert.equal(p.nodes.get('btnFolderSelect').disabled, true, 'the NAS root cannot be a destination');
+  assert.equal(list.children[0].textContent, '<b>Downloads & Ä</b>', 'NAS names are literal text');
+  await list.children[0].listeners.click();
+  assert.equal(p.nodes.get('folderPath').textContent, '/downloads');
+  await list.children[0].listeners.click();
+  assert.equal(p.nodes.get('folderPath').textContent, '/downloads/Films & Serien');
+  await p.nodes.get('btnFolderSelect').listeners.click();
+  assert.equal(p.nodes.get('folderDialog').open, false);
+  assert.equal(p.evaluate('addDestinationChoice.mode'), 'custom');
+  assert.equal(p.nodes.get('addDestination').textContent, 'downloads/Films & Serien');
+  assert.equal(p.nodes.get('addDestination').hidden, false);
+  assert.equal(h.data.session.addDestinationDraft.path, 'downloads/Films & Serien');
+  assert.equal(h.data.local.defaultDestination, 'saved/default');
+  assert.equal(p.nodes.get('defaultDestination').value, 'saved/default');
+});
 
-function makeBrowser({ local = {}, session = {},
-  grantedOrigins = ['http://*/*', 'https://*/*'], grantRequests = true } = {}) {
-  const changes = event();
-  let userGesture = false;
-  const withUserGesture = fn => {
-    const previous = userGesture;
-    userGesture = true;
-    // Firefox's permission prompt must be called directly from the input
-    // handler. An async continuation does not inherit this harness gesture.
-    try { return fn(); } finally { userGesture = previous; }
-  };
-  const permissionAdded = event(), permissionRemoved = event();
-  const permissionState = {
-    grantedOrigins: new Set(grantedOrigins), requestGranted: grantRequests,
-    requests: [], checks: [], gestureViolations: [],
-    grant(origins) {
-      const added = origins.filter(origin => !this.grantedOrigins.has(origin));
-      for (const origin of added) this.grantedOrigins.add(origin);
-      if (added.length) queueMicrotask(() => permissionAdded.emit({ origins: added }));
-    },
-    revoke(origins) {
-      const removed = origins.filter(origin => this.grantedOrigins.delete(origin));
-      if (removed.length) queueMicrotask(() => permissionRemoved.emit({ origins: removed }));
-    },
-  };
-  const hasOrigins = origins => origins.every(origin => [...permissionState.grantedOrigins]
-    .some(granted => granted === '<all_urls>' || matchPattern(granted, origin)));
-  const permissions = {
-    onAdded: permissionAdded, onRemoved: permissionRemoved,
-    async contains(request) {
-      permissionState.checks.push(plain(request));
-      return hasOrigins(request.origins ?? []);
-    },
-    async request(request) {
-      permissionState.requests.push(plain(request));
-      if (!userGesture) {
-        permissionState.gestureViolations.push(plain(request));
-        throw new Error('permissions.request must be called from a user input handler');
-      }
-      // Firefox answers already-held rights silently; a configured denial
-      // represents the choice for new rights, not revocation of existing ones.
-      if (hasOrigins(request.origins ?? [])) return true;
-      if (!permissionState.requestGranted) return false;
-      permissionState.grant([...request.origins ?? []]);
-      return true;
-    },
-    async remove(request) { permissionState.revoke([...request.origins ?? []]); return true; },
-    async getAll() { return { origins: [...permissionState.grantedOrigins], permissions: [] }; },
-  };
-  const data = { local: { ...defaults, ...local }, session: { sid: 'old-sid', apiPaths: apis, ...session } };
-  const writes = [];
-  const area = name => ({
-    async get(keys = null) {
-      const stored = data[name];
-      if (keys === null) return structuredClone(stored);
-      if (typeof keys === 'string') return structuredClone({ [keys]: stored[keys] });
-      if (Array.isArray(keys)) return structuredClone(Object.fromEntries(keys.filter(k => k in stored).map(k => [k, stored[k]])));
-      return structuredClone({ ...keys, ...Object.fromEntries(Object.keys(keys).filter(k => k in stored).map(k => [k, stored[k]])) });
-    },
-    async set(values) {
-      values = structuredClone(values);
-      writes.push({ area: name, values });
-      const delta = {};
-      for (const [key, value] of Object.entries(values)) {
-        if (JSON.stringify(data[name][key]) === JSON.stringify(value)) continue;
-        delta[key] = { oldValue: data[name][key], newValue: value };
-        data[name][key] = value;
-      }
-      if (Object.keys(delta).length) queueMicrotask(() => changes.emit(delta, name));
-    },
-    async remove(keys) {
-      const delta = {};
-      for (const key of [].concat(keys)) {
-        if (!(key in data[name])) continue;
-        delta[key] = { oldValue: data[name][key] };
-        delete data[name][key];
-      }
-      if (Object.keys(delta).length) queueMicrotask(() => changes.emit(delta, name));
-    },
-    async clear() { await this.remove(Object.keys(data[name])); },
-  });
-  const alarmCalls = [], activeAlarms = new Set(), notifications = [], badges = [];
-  const popupCalls = [], tabCalls = [];
-  const extensionViews = new Map();
-  const contentReceivers = new Map();
-  // The filter each registration asks for is kept, and applied: what this
-  // listener is allowed to see is the point of it, not an implementation
-  // detail, and an event that the real filter would never deliver must not
-  // reach the handler here either.
-  const errorFilters = [], startFilters = [];
-  const errorListeners = new Map(), startListeners = new Map();
-  const deliver = (listeners, details) => [...listeners]
-    .filter(([, filter]) => (filter?.urls ?? []).some(pattern => matchPattern(pattern, details.url)))
-    .map(([fn]) => fn(details));
-  const listening = (filters, listeners) => ({
-    addListener: (fn, filter) => { filters.push(filter); listeners.set(fn, filter); },
-    removeListener: fn => listeners.delete(fn),
-    emit: details => deliver(listeners, details),
-  });
-  const webRequest = {
-    onErrorOccurred: listening(errorFilters, errorListeners),
-    // Nothing is read from this one but the requestId, which is what ties a
-    // refusal to the request that met it. Filtered exactly like the other, so
-    // a test cannot bind an id through a filter the real one would not deliver.
-    onBeforeRequest: listening(startFilters, startListeners),
-  };
-  const runtime = { onMessage: event(), onConnect: event(), onInstalled: event(), onStartup: event() };
-  runtime.sendMessage = message => new Promise(resolve => {
-    // Firefox does not forward the page's user-input flag with a runtime
-    // message. A background listener must not borrow the sender's gesture.
-    const previous = userGesture;
-    userGesture = false;
-    try { runtime.onMessage.emit(message, { url: runtime.getURL('popup/popup.html') }, resolve); }
-    finally { userGesture = previous; }
-  });
-  runtime.connect = port => { port.onDisconnect = event(); runtime.onConnect.emit(port); return port; };
-  runtime.getURL = path => `moz-extension://test-extension/${path}`;
-  const browser = {
-    storage: { local: area('local'), session: area('session'), onChanged: changes }, runtime,
-    permissions,
-    extension: { getViews: ({ type } = {}) => [...extensionViews]
-      .filter(([, viewType]) => type === undefined || type === viewType).map(([view]) => view) },
-    i18n: { getMessage: (key, subs = []) => key + (subs.length ? ':' + subs.join('|') : ''), getUILanguage: () => 'en' },
-    alarms: { onAlarm: event(),
-      create: (name, options) => { activeAlarms.add(name); alarmCalls.push({ name, options, created: true }); },
-      clear: async name => { activeAlarms.delete(name); alarmCalls.push({ name, created: false }); return true; },
-      get: async name => (activeAlarms.has(name) ? { name } : undefined) },
-    notifications: { create: async info => { notifications.push(info); return 'notification'; } },
-    // What the badge was told, in order: a stale answer overwriting a newer
-    // one is invisible unless the writes themselves are on record.
-    action: { setBadgeText: info => badges.push(info?.text), setBadgeBackgroundColor() {},
-      setBadgeTextColor() {}, async openPopup(options) { popupCalls.push(plain(options ?? {})); } },
-    tabs: {
-      async create(options) { tabCalls.push(plain(options)); return { id: tabCalls.length, ...options }; },
-      async query() { return [...contentReceivers.keys()].map(id => ({ id })); },
-      async sendMessage(tabId, message) {
-        const receiver = contentReceivers.get(tabId);
-        if (!receiver) throw new Error('No content script in this tab');
-        receiver.emit(message);
-      },
-    },
-    contextMenus: { onShown: event(), onClicked: event(), removeAll: fn => fn(), create() {}, update() {}, refresh() {} },
-    webRequest,
-  };
-  return { browser, data, writes, alarmCalls, notifications, badges, popupCalls, tabCalls, errorFilters, startFilters,
-    webRequest, permissionState, withUserGesture, extensionViews, contentReceivers };
-}
+test('settings folder picker immediately saves the chosen default destination', async () => {
+  const h = await background(destinationFetch, { local: { defaultDestination: 'saved/default' } });
+  const p = await destinationPopup(h);
+  await p.nodes.get('btnBrowseDefaultDestination').listeners.click();
+  await p.nodes.get('btnFolderShares').listeners.click();
+  await p.nodes.get('folderList').children[0].listeners.click();
+  await p.nodes.get('btnFolderSelect').listeners.click();
+  assert.equal(p.nodes.get('defaultDestination').value, 'downloads');
+  assert.equal(p.nodes.get('folderDialog').open, false);
+  assert.equal(p.nodes.get('btnBrowseDefaultDestination').classList.contains('pending'), false);
+  assert.equal(h.data.session.destDraft, undefined);
+  assert.equal(p.evaluate('addDestinationChoice.mode'), 'default');
+  assert.equal(h.data.local.defaultDestination, 'downloads');
+  assert.equal(p.nodes.get('addDestination').textContent, 'downloads');
+});
 
-/**
- * Just enough document for a page to be mounted against: look an element up by
- * id, set a value, call the listener it registered.
- */
-function domStub(withUserGesture = fn => fn()) {
-  const nodes = new Map();
-  const node = id => {
-    const listeners = {}, classes = new Set();
-    return { id, value: '', textContent: '', hidden: false, disabled: false, readOnly: false, checked: false,
-      dataset: {}, style: {}, attributes: {}, open: false, listeners,
-      classList: { add: x => classes.add(x), remove: x => classes.delete(x),
-        contains: x => classes.has(x),
-        toggle(x, on) { if (on) classes.add(x); else classes.delete(x); } },
-      addEventListener(type, fn) {
-        listeners[type] = ['click', 'change', 'input', 'keydown'].includes(type)
-          ? (...args) => withUserGesture(() => fn(...args)) : fn;
-      },
-      setAttribute(key, value) { this.attributes[key] = value; },
-      // No tree is kept here — appendChild and replaceChildren are stubs — so
-      // nothing is ever inside anything else. Reflexive and no more, rather
-      // than a "yes" that would let a focus test pass without a focus.
-      contains(el) { return el === this; },
-      querySelectorAll: () => [], querySelector: () => node(''),
-      replaceChildren() {}, appendChild() {}, append() {}, focus() {}, select() {},
-      // Enough of a <template> for renderTasks to stamp out task cards.
-      content: { firstElementChild: { cloneNode: () => node('') } },
+test('one settings destination button browses unchanged paths and saves manual edits', async () => {
+  const h = await background(destinationFetch, { local: { defaultDestination: 'saved/default' } });
+  const p = await destinationPopup(h);
+  const field = p.nodes.get('defaultDestination');
+  const button = p.nodes.get('btnBrowseDefaultDestination');
+  assert.equal(button.textContent, 'destinationBrowse');
+  field.value = '  saved/default  ';
+  field.listeners.input();
+  assert.equal(button.textContent, 'destinationBrowse', 'surrounding spaces do not create an unsaved change');
+  field.value = 'downloads/manual';
+  field.listeners.input();
+  assert.equal(button.textContent, 'save');
+  await until(() => h.data.session.destDraft === 'downloads/manual');
+  assert.equal(h.data.local.defaultDestination, 'saved/default', 'typing alone never commits');
+  await button.listeners.click();
+  assert.equal(h.data.local.defaultDestination, 'downloads/manual');
+  assert.equal(p.nodes.get('folderDialog').open, false, 'Save must not also open the picker');
+  for (const fire of [...p.timers.values()]) fire();
+  assert.equal(button.textContent, 'destinationBrowse');
+  await button.listeners.click();
+  assert.equal(p.nodes.get('folderDialog').open, true);
+  p.nodes.get('btnFolderCancel').listeners.click();
+  field.value = '';
+  field.listeners.input();
+  assert.equal(button.textContent, 'save', 'clearing a custom path is a change to the NAS default');
+  await until(() => h.data.session.destDraft === '');
+  field.listeners.keydown({ key: 'Enter', preventDefault() {} });
+  await until(() => h.data.local.defaultDestination === '' && !button.disabled);
+  for (const fire of [...p.timers.values()]) fire();
+  assert.equal(button.textContent, 'destinationBrowse');
+});
+
+test('destination save feedback cannot hide newer manual edits', async () => {
+  const h = await background(destinationFetch);
+  const p = await destinationPopup(h);
+  const field = p.nodes.get('defaultDestination');
+  const button = p.nodes.get('btnBrowseDefaultDestination');
+  field.value = 'downloads/saved';
+  field.listeners.input();
+  await until(() => h.data.session.destDraft === field.value);
+  await button.listeners.click();
+  field.value = 'downloads/newer';
+  field.listeners.input();
+  assert.equal(button.textContent, 'save');
+  for (const fire of [...p.timers.values()]) fire();
+  assert.equal(button.textContent, 'save', 'an old confirmation timer must not restore Browse');
+  assert.equal(button.classList.contains('pending'), true);
+  assert.equal(h.data.local.defaultDestination, 'downloads/saved');
+  field.value = 'downloads/saved';
+  field.listeners.input();
+  assert.equal(button.textContent, 'destinationBrowse', 'reverting the draft restores Browse');
+});
+
+test('a failed manual destination save keeps Save available and retains the draft', async () => {
+  const h = await background(destinationFetch, { local: { defaultDestination: 'saved/default' } });
+  const p = await destinationPopup(h);
+  const field = p.nodes.get('defaultDestination');
+  const button = p.nodes.get('btnBrowseDefaultDestination');
+  field.value = 'downloads/retry';
+  field.listeners.input();
+  await until(() => h.data.session.destDraft === field.value);
+  const send = h.browser.runtime.sendMessage;
+  h.browser.runtime.sendMessage = message => message.action === 'settingsUpdated'
+    ? Promise.resolve({ ok: false, error: 'Could not save folder' }) : send(message);
+  await button.listeners.click();
+  assert.equal(h.data.local.defaultDestination, 'saved/default');
+  assert.equal(h.data.session.destDraft, 'downloads/retry');
+  assert.equal(button.textContent, 'save');
+  assert.equal(button.disabled, false);
+  assert.equal(p.nodes.get('downloadsSaveError').hidden, false);
+  h.browser.runtime.sendMessage = send;
+  await button.listeners.click();
+  assert.equal(h.data.local.defaultDestination, 'downloads/retry');
+});
+
+test('a failed settings picker save stays open for retry without changing the saved folder', async () => {
+  const h = await background(destinationFetch, { local: { defaultDestination: 'saved/default' } });
+  const p = await destinationPopup(h);
+  await p.nodes.get('btnBrowseDefaultDestination').listeners.click();
+  await p.nodes.get('btnFolderShares').listeners.click();
+  await p.nodes.get('folderList').children[0].listeners.click();
+  const send = h.browser.runtime.sendMessage;
+  h.browser.runtime.sendMessage = message => message.action === 'settingsUpdated'
+    ? Promise.resolve({ ok: false, error: 'Could not save folder' }) : send(message);
+  await p.nodes.get('btnFolderSelect').listeners.click();
+  assert.equal(h.data.local.defaultDestination, 'saved/default');
+  assert.equal(p.nodes.get('folderDialog').open, true);
+  assert.equal(p.nodes.get('folderStatus').classList.contains('error'), true);
+  assert.equal(p.nodes.get('folderStatus').textContent, 'Could not save folder');
+  assert.equal(p.nodes.get('btnFolderSelect').disabled, false);
+  h.browser.runtime.sendMessage = send;
+  await p.nodes.get('btnFolderSelect').listeners.click();
+  assert.equal(h.data.local.defaultDestination, 'downloads');
+  assert.equal(p.nodes.get('folderDialog').open, false);
+});
+
+test('a settings picker save preserves a newer destination draft from another view', async () => {
+  const h = await background(destinationFetch, { local: { defaultDestination: 'saved/default' } });
+  const p = await destinationPopup(h), other = popup(h, { view: 'tab' });
+  await other.evaluate('loadSettings()');
+  await p.nodes.get('btnBrowseDefaultDestination').listeners.click();
+  await p.nodes.get('btnFolderShares').listeners.click();
+  await p.nodes.get('folderList').children[0].listeners.click();
+  const gate = deferred(), started = deferred(), send = h.browser.runtime.sendMessage;
+  h.browser.runtime.sendMessage = async message => {
+    const result = await send(message);
+    if (message.action === 'settingsUpdated' && Object.hasOwn(message.options ?? {}, 'defaultDestination')) {
+      started.resolve();
+      await gate.promise;
+    }
+    return result;
+  };
+  const saving = p.nodes.get('btnFolderSelect').listeners.click();
+  await started.promise;
+  other.nodes.get('defaultDestination').value = 'downloads/newer';
+  await other.evaluate('saveDestDraft()');
+  gate.resolve();
+  await saving;
+  assert.equal(h.data.local.defaultDestination, 'downloads');
+  assert.equal(h.data.session.destDraft, 'downloads/newer');
+  const reopened = popup(h);
+  await reopened.evaluate('loadSettings()');
+  await reopened.evaluate('loadConnDraft()');
+  assert.equal(reopened.nodes.get('defaultDestination').value, 'downloads/newer');
+  assert.equal(reopened.nodes.get('btnBrowseDefaultDestination').textContent, 'save');
+});
+
+test('a cancelled picker or changed NAS cannot commit a folder waiting for its draft write', async () => {
+  for (const change of ['cancel', 'connection']) {
+    const h = await background(destinationFetch, { local: { defaultDestination: 'saved/default' } });
+    const p = await destinationPopup(h);
+    await p.nodes.get('btnBrowseDefaultDestination').listeners.click();
+    await p.nodes.get('folderList').children[0].listeners.click();
+    const gate = deferred(), started = deferred(), send = h.browser.runtime.sendMessage;
+    h.browser.runtime.sendMessage = async message => {
+      const result = await send(message);
+      if (message.action === 'destinationDraft' && message.operation === 'write') {
+        started.resolve();
+        await gate.promise;
+      }
+      return result;
     };
-  };
-  const document = { getElementById(id) { if (!nodes.has(id)) nodes.set(id, node(id)); return nodes.get(id); },
-    querySelectorAll: () => [], createElement: () => node(''), createDocumentFragment: () => node(''), documentElement: {} };
-  return { nodes, document };
-}
+    const saving = p.nodes.get('btnFolderSelect').listeners.click();
+    await started.promise;
+    if (change === 'cancel') p.nodes.get('btnFolderCancel').listeners.click();
+    else {
+      await h.send({ action: 'settingsUpdated', connection: { ...defaults, host: 'new-nas.example' } });
+    }
+    gate.resolve();
+    await saving;
+    await p.evaluate('settingsSaves');
+    assert.equal(h.data.local.defaultDestination, 'saved/default', change);
+    assert.equal(p.nodes.get('folderDialog').open, false, change);
+  }
+});
 
-async function background(fetchImpl = success, storage = {}) {
-  const h = makeBrowser(storage);
-  const requests = [];
-  let now = 100000;
-  class Clock extends Date { static now() { return now; } }
-  const context = vm.createContext({ browser: h.browser, URL, URLSearchParams, FormData, Blob, Date: Clock,
-    AbortSignal: { timeout: ms => ({ timeout: ms }) },
-    setTimeout(fn, ms) { now += ms; queueMicrotask(fn); return 1; },
-    async fetch(url, options = {}) {
-      const body = options.body;
-      requests.push({ url, body: body ? Object.fromEntries(body.entries()) : {},
-        method: options.method ?? 'GET', redirect: options.redirect });
-      return fetchImpl(url, options);
-    },
-  });
-  vm.runInContext(scripts.actions + '\n' + scripts.background, context);
-  const evaluate = code => vm.runInContext(code, context);
-  await evaluate('stateReady');
-  const api = evaluate('({ apiFetch, apiAddTaskBatch, addBatchWithDetail, apiBulkTaskAction, apiRetryTask, apiLogout, recordForPopup, readConnectionVersion, addDownloadTasksBulk })');
-  // What the popup would have received with its task list, and sends back with every action on it.
-  const connection = evaluate('connectionKey')(h.data.local);
-  return { ...h, context, evaluate, api, requests, connection, send: message => h.browser.runtime.sendMessage(message) };
-}
+test('a queued settings picker save cannot apply an old NAS folder after another view changes the connection', async () => {
+  const h = await background(destinationFetch, { local: { defaultDestination: 'saved/default' } });
+  const p = await destinationPopup(h);
+  await p.nodes.get('btnBrowseDefaultDestination').listeners.click();
+  await p.nodes.get('folderList').children[0].listeners.click();
+  const gate = deferred(), started = deferred(), submitted = deferred();
+  const queued = h.evaluate('queueSettingsWrite')(async () => { started.resolve(); await gate.promise; });
+  await started.promise;
+  const changing = h.send({ action: 'settingsUpdated', connection: { ...defaults, host: 'new-nas.example' } });
+  const send = h.browser.runtime.sendMessage;
+  h.browser.runtime.sendMessage = message => {
+    const result = send(message);
+    if (message.action === 'settingsUpdated' && Object.hasOwn(message.options ?? {}, 'defaultDestination')) {
+      submitted.resolve(message);
+    }
+    return result;
+  };
+  const saving = p.nodes.get('btnFolderSelect').listeners.click();
+  const message = await submitted.promise;
+  assert.equal(message.destinationConnection, h.connection, 'the selected folder remains bound to its NAS');
+  assert.equal(h.data.local.host, 'old-nas.example', 'the popup check still sees its original connection');
+  gate.resolve();
+  await Promise.all([queued, changing, saving]);
+  await p.evaluate('settingsSaves');
+  assert.equal(h.data.local.host, 'new-nas.example');
+  assert.equal(h.data.local.defaultDestination, 'saved/default');
+  assert.equal(p.nodes.get('folderDialog').open, false);
+});
 
-function popup(h = makeBrowser(), { view = 'popup', hash = '' } = {}) {
-  const { nodes, document } = domStub(h.withUserGesture);
-  const timers = new Map();
-  const ports = new Set();
-  let timerId = 0;
-  const window = {
-    document, location: new URL(`moz-extension://test-extension/popup/popup.html${hash}`), closed: false,
-    close() {
-      if (window.closed) return;
-      window.closed = true;
-      h.extensionViews.delete(window);
-      timers.clear();
-      for (const port of ports) port.onDisconnect.emit();
-      ports.clear();
-    },
+test('the dynamic destination button follows saved changes without overwriting manual edits', async () => {
+  const h = await background(destinationFetch, { local: { defaultDestination: 'saved/default' } });
+  const p = await destinationPopup(h);
+  const field = p.nodes.get('defaultDestination');
+  const button = p.nodes.get('btnBrowseDefaultDestination');
+  await h.browser.storage.local.set({ defaultDestination: 'saved/elsewhere' });
+  assert.equal(field.value, 'saved/elsewhere');
+  assert.equal(button.textContent, 'destinationBrowse');
+  field.value = 'downloads/unsaved';
+  field.listeners.input();
+  await h.browser.storage.local.set({ defaultDestination: 'saved/third' });
+  assert.equal(field.value, 'downloads/unsaved');
+  assert.equal(button.textContent, 'save');
+  await h.browser.storage.local.set({ defaultDestination: 'downloads/unsaved' });
+  assert.equal(field.value, 'downloads/unsaved');
+  assert.equal(button.textContent, 'destinationBrowse');
+});
+
+test('popup sends custom, saved and NAS destinations and retires a successful choice', async () => {
+  for (const [mode, path, expected] of [
+    ['custom', '/downloads/Films & Serien ', 'downloads/Films & Serien '],
+    ['nas', '', undefined], ['default', '', 'saved/default'],
+  ]) {
+    const h = await background(destinationFetch, { local: { defaultDestination: 'saved/default' } });
+    const p = await destinationPopup(h);
+    await chooseDestination(p, mode, path);
+    p.nodes.get('bulkLinks').value = 'https://download.example/a\nhttps://download.example/b';
+    await p.api.addBulkLinks();
+    const creates = h.requests.filter(request => request.body.method === 'create');
+    assert.equal(creates.length, 1, mode);
+    assert.equal(creates[0].body.destination, expected, mode);
+    assert.equal(h.data.local.defaultDestination, 'saved/default', mode);
+    assert.equal(h.data.session.addDestinationDraft, undefined, mode);
+    assert.equal(p.evaluate('addDestinationChoice.mode'), 'default', mode);
+    // New links must not resurrect the previous add's folder after reopening.
+    p.nodes.get('bulkLinks').value = 'https://download.example/new';
+    await p.evaluate('saveDraft()');
+    p.window.close();
+    const reopened = await destinationPopup(h);
+    assert.equal(reopened.evaluate('addDestinationChoice.mode'), 'default', mode);
+    assert.equal(reopened.nodes.get('addDestination').textContent, 'saved/default', mode);
+  }
+});
+
+test('a folder chosen before collecting links survives reopening and Clear list retires it', async () => {
+  const h = await background(destinationFetch);
+  const p = await destinationPopup(h);
+  await chooseDestination(p, 'custom', 'downloads/later');
+  p.window.close();
+  const reopened = await destinationPopup(h);
+  assert.equal(reopened.nodes.get('bulkLinks').value, '');
+  assert.equal(reopened.evaluate('addDestinationChoice.mode'), 'custom');
+  assert.equal(reopened.nodes.get('addDestination').textContent, 'downloads/later');
+  await reopened.evaluate('clearDraft()');
+  assert.equal(h.data.session.addDestinationDraft, undefined);
+  assert.equal(reopened.evaluate('addDestinationChoice.mode'), 'default');
+  assert.equal(reopened.nodes.get('addDestination').textContent, 'destinationNasDefault');
+});
+
+test('failed popup adds retain the chosen folder with the remaining links', async () => {
+  const h = await background(async (url, options) => options.body?.get('method') === 'create'
+    ? response({ success: false, error: { code: 402 } }) : destinationFetch(url, options));
+  const p = await destinationPopup(h);
+  await chooseDestination(p, 'custom', 'downloads/private');
+  p.nodes.get('bulkLinks').value = 'https://download.example/a';
+  await p.api.addBulkLinks();
+  assert.equal(p.evaluate('addDestinationChoice.mode'), 'custom');
+  assert.equal(p.nodes.get('addDestination').textContent, 'downloads/private');
+  assert.equal(h.data.session.addDestinationDraft.path, 'downloads/private');
+  p.window.close();
+  const reopened = await destinationPopup(h);
+  assert.equal(reopened.nodes.get('bulkLinks').value, 'https://download.example/a');
+  assert.equal(reopened.nodes.get('addDestination').textContent, 'downloads/private');
+});
+
+test('late folder replies cannot replace newer navigation or reopen a cancelled picker', async () => {
+  for (const action of ['navigate', 'cancel', 'connection']) {
+    const pending = deferred(), started = deferred();
+    const h = await background(async (url, options) => {
+      if (options.body?.get('folder_path') === '/downloads/slow') {
+        started.resolve(); return pending.promise;
+      }
+      return destinationFetch(url, options);
+    });
+    const p = await destinationPopup(h);
+    await p.evaluate("openFolderBrowser('add')");
+    const old = p.evaluate("loadFolders('/downloads/slow')");
+    await started.promise;
+    if (action === 'navigate') await p.evaluate("loadFolders('/downloads/new')");
+    else if (action === 'cancel') p.nodes.get('btnFolderCancel').listeners.click();
+    else p.evaluate('invalidateConnectionView()');
+    pending.resolve(folderResponse('/downloads/slow'));
+    await old;
+    if (action === 'navigate') {
+      assert.equal(p.nodes.get('folderPath').textContent, '/downloads/new');
+      await p.nodes.get('btnFolderSelect').listeners.click();
+      assert.equal(p.nodes.get('addDestination').textContent, 'downloads/new');
+    } else {
+      assert.equal(p.nodes.get('folderDialog').open, false, action);
+      assert.equal(p.nodes.get('folderList').children.length, 0, action);
+      assert.equal(p.evaluate('addDestinationChoice.mode'), 'default', action);
+    }
+  }
+});
+
+test('a folder permission failure stays in the picker and manual paths still work', async () => {
+  const h = await background(async (url, options) => options.body?.get('api') === 'SYNO.FileStation.List'
+    ? response({ success: false, error: { code: 105 } }) : destinationFetch(url, options));
+  const p = await destinationPopup(h);
+  await p.evaluate("openFolderBrowser('add')");
+  assert.equal(p.nodes.get('folderStatus').classList.contains('error'), true);
+  assert.match(p.nodes.get('folderStatus').textContent, /folderBrowseFailed:105/);
+  assert.equal(p.nodes.get('btnFolderSelect').disabled, true);
+  p.nodes.get('folderManualPath').value = 'downloads/manual';
+  p.nodes.get('folderManualPath').listeners.input();
+  assert.equal(p.nodes.get('btnFolderSelect').disabled, false);
+  await p.nodes.get('btnFolderSelect').listeners.click();
+  p.nodes.get('bulkLinks').value = 'https://download.example/a';
+  await p.api.addBulkLinks();
+  assert.equal(h.requests.find(request => request.body.method === 'create').body.destination, 'downloads/manual');
+});
+
+test('an in-flight add locks folder controls and closes its picker', async () => {
+  const h = await background(destinationFetch);
+  const p = await destinationPopup(h);
+  await p.evaluate("openFolderBrowser('add')");
+  p.api.setAddBusy(true);
+  assert.equal(p.nodes.get('folderDialog').open, false);
+  assert.equal(p.nodes.get('btnBrowseAddDestination').disabled, true);
+  assert.equal(p.nodes.get('addDestination').textContent, 'destinationNasDefault');
+  p.api.setAddBusy(false);
+  assert.equal(p.nodes.get('btnBrowseAddDestination').disabled, false);
+});
+
+test('a pending newer folder edit survives an older successful popup result', async () => {
+  const h = await background(destinationFetch);
+  const p = await destinationPopup(h);
+  await chooseDestination(p, 'custom', 'downloads/old');
+  const old = await p.evaluate('addDestinationWrite');
+  const pending = deferred(), started = deferred();
+  const send = h.browser.runtime.sendMessage;
+  h.browser.runtime.sendMessage = message => {
+    if (message.action === 'addDestinationDraft' && message.operation === 'write') {
+      started.resolve(); return pending.promise.then(() => send(message));
+    }
+    return send(message);
   };
-  h.extensionViews.set(window, view);
-  // A closed page cannot react to later storage/permission events. Keep the
-  // shared browser alive for background work and for other open views.
-  const whileOpen = source => {
-    const listeners = new Map();
-    return {
-      addListener(fn) {
-        const listener = (...args) => { if (!window.closed) return fn(...args); };
-        listeners.set(fn, listener);
-        source.addListener(listener);
-      },
-      removeListener(fn) {
-        const listener = listeners.get(fn);
-        if (listener) source.removeListener(listener);
-        listeners.delete(fn);
-      },
-    };
-  };
-  const browser = {
-    ...h.browser,
-    storage: { ...h.browser.storage, onChanged: whileOpen(h.browser.storage.onChanged) },
-    permissions: { ...h.browser.permissions,
-      // Resolve these dynamically so existing tests can defer a browser answer.
-      contains: (...args) => h.browser.permissions.contains(...args),
-      request: (...args) => h.browser.permissions.request(...args),
-      onAdded: whileOpen(h.browser.permissions.onAdded),
-      onRemoved: whileOpen(h.browser.permissions.onRemoved) },
-    runtime: { ...h.browser.runtime,
-      getManifest: (...args) => h.browser.runtime.getManifest(...args),
-      sendMessage: (...args) => window.closed
-        ? Promise.reject(new Error('The extension view has closed'))
-        : h.browser.runtime.sendMessage(...args),
-      connect: (...args) => {
-        const port = h.browser.runtime.connect(...args);
-        ports.add(port);
-        return port;
-      },
-    },
-  };
-  const context = vm.createContext({ browser, document, window, location: window.location, Date, URL,
-    setTimeout(fn) { timers.set(++timerId, () => { if (!window.closed) fn(); }); return timerId; },
-    clearTimeout: id => timers.delete(id),
-    setInterval: () => ++timerId, clearInterval() {},
-  });
-  // Mount the actual event handlers and functions without automatic popup init.
-  const source = scripts.popup.slice(0, scripts.popup.indexOf('(async function init() {'));
-  vm.runInContext(scripts.actions + '\n' + source, context);
-  const evaluate = code => vm.runInContext(code, context);
-  const api = evaluate('({ setAddBusy, syncAddControls, loadAddBusy, consumeLastAdd, applyAddOutcome, loadDraft, sortTasks, calcProgress, updateTotalSpeed, commitSettings, addBulkLinks, syncConnectionProblem })');
-  return { ...h, context, evaluate, api, nodes, document, window, timers };
-}
+  const saving = chooseDestination(p, 'custom', 'downloads/new');
+  await started.promise;
+  await p.api.applyAddOutcome({ success: true, added: 0, connection: h.connection,
+    addDestinationDraftRevision: old.revision });
+  assert.equal(p.nodes.get('addDestination').textContent, 'downloads/new');
+  assert.equal(p.evaluate('addDestinationChoice.mode'), 'custom');
+  pending.resolve();
+  await saving;
+  assert.equal(h.data.session.addDestinationDraft.path, 'downloads/new');
+});
+
+test('the displayed destination follows the saved default until an explicit folder is chosen', async () => {
+  const h = await background(destinationFetch, { local: { defaultDestination: 'saved/first' } });
+  const p = await destinationPopup(h);
+  assert.equal(p.nodes.get('addDestination').textContent, 'saved/first');
+  await h.browser.storage.local.set({ defaultDestination: 'saved/second' });
+  await until(() => p.nodes.get('addDestination').textContent === 'saved/second');
+  await chooseDestination(p, 'custom', 'downloads/chosen');
+  await h.browser.storage.local.set({ defaultDestination: 'saved/third' });
+  assert.equal(p.nodes.get('addDestination').textContent, 'downloads/chosen');
+  await chooseDestination(p, 'nas');
+  assert.equal(p.nodes.get('addDestination').textContent, 'destinationNasDefault');
+  await chooseDestination(p, 'default');
+  assert.equal(p.nodes.get('addDestination').textContent, 'saved/third');
+});
+
+test('settings can return to the NAS default without changing the per-add folder', async () => {
+  const h = await background(destinationFetch, { local: { defaultDestination: 'saved/default' } });
+  const p = await destinationPopup(h);
+  await chooseDestination(p, 'custom', 'downloads/chosen');
+  await p.nodes.get('btnBrowseDefaultDestination').listeners.click();
+  assert.equal(p.nodes.get('btnFolderDefault').hidden, true);
+  await p.nodes.get('btnFolderNasDefault').listeners.click();
+  assert.equal(p.nodes.get('defaultDestination').value, '');
+  assert.equal(p.nodes.get('addDestination').textContent, 'downloads/chosen');
+  assert.equal(h.data.local.defaultDestination, '');
+  assert.equal(h.data.session.destDraft, undefined);
+  assert.equal(p.nodes.get('folderDialog').open, false);
+  assert.equal(p.nodes.get('addDestination').textContent, 'downloads/chosen');
+});
+
+test('cancelling a manually edited folder leaves the selected destination intact', async () => {
+  const h = await background(destinationFetch);
+  const p = await destinationPopup(h);
+  await chooseDestination(p, 'custom', 'downloads/chosen');
+  await p.nodes.get('btnBrowseAddDestination').listeners.click();
+  p.nodes.get('folderManualPath').value = 'downloads/not-confirmed';
+  p.nodes.get('folderManualPath').listeners.input();
+  p.nodes.get('btnFolderCancel').listeners.click();
+  assert.equal(p.nodes.get('folderDialog').open, false);
+  assert.equal(p.nodes.get('addDestination').textContent, 'downloads/chosen');
+  assert.equal(h.data.session.addDestinationDraft.path, 'downloads/chosen');
+});
+
+test('the flexible Links section preserves its existing collapsed-state setting', async () => {
+  const h = await background(destinationFetch, { local: {
+    sectionStates: { addLinksSection: false, addFilesSection: true },
+  } });
+  const p = await destinationPopup(h);
+  const links = p.document.getElementById('addLinksSection');
+  const files = p.document.getElementById('addFilesSection');
+  const remembered = p.evaluate('REMEMBERED_SECTIONS');
+  p.document.querySelectorAll = selector => selector === remembered ? [links, files] : [];
+  await p.evaluate('loadSectionStates()');
+  assert.equal(p.nodes.get('btnToggleAddLinksSection').attributes['aria-expanded'], 'false');
+  assert.equal(p.nodes.get('addLinksBody').hidden, true);
+  assert.equal(files.open, true);
+  p.nodes.get('btnToggleAddLinksSection').listeners.click();
+  await until(() => h.data.local.sectionStates.addLinksSection === true);
+  assert.equal(p.nodes.get('btnToggleAddLinksSection').attributes['aria-expanded'], 'true');
+  assert.equal(p.nodes.get('addLinksBody').hidden, false);
+  assert.equal(h.data.local.sectionStates.addFilesSection, true);
+  p.nodes.get('btnToggleAddLinksSection').listeners.click();
+  await until(() => h.data.local.sectionStates.addLinksSection === false);
+  p.window.close();
+  const reopened = await destinationPopup(h);
+  reopened.document.querySelectorAll = selector => selector === remembered
+    ? [reopened.document.getElementById('addLinksSection'), reopened.document.getElementById('addFilesSection')] : [];
+  await reopened.evaluate('loadSectionStates()');
+  assert.equal(reopened.nodes.get('btnToggleAddLinksSection').attributes['aria-expanded'], 'false');
+  assert.equal(reopened.nodes.get('addLinksBody').hidden, true);
+});
 
 test('NAS permission scopes normalize hosts and cover ports without granting other hosts', async () => {
   const h = await background();
@@ -828,7 +1580,7 @@ test('the toolbar permission button closes before the decision and reconnects on
     assert.deepEqual(h.permissionState.requests, [{ origins: ['https://old-nas.example/*'] }]);
     assert.deepEqual(h.permissionState.gestureViolations, []);
     assert.equal(p.window.closed, true, 'the pending browser decision must not keep the popup over its prompt');
-    assert.equal(h.evaluate('popupOpen'), false, 'closing the view also disconnects its port');
+    assert.equal(h.evaluate('popupOpen()'), false, 'closing the view also disconnects its port');
     assert.equal(h.browser.extension.getViews({ type: 'popup' }).includes(p.window), false);
     assert.equal(h.requests.length, 0);
     assert.deepEqual(h.tabCalls, [], 'the button must not open a replacement tab');
@@ -1652,7 +2404,11 @@ test('a delayed initial content answer cannot revive capture after permission re
     assert.equal(content.click({ target: anchor }).prevented, false, 'capture starts closed until its first confirmed answer');
     if (change === 'revocation') h.permissionState.revoke(['http://*/*', 'https://*/*']);
     else await h.browser.storage.local.set({ autoCaptureMagnets: false });
-    await until(() => reads >= 2);
+    if (change === 'revocation') await until(() => reads >= 2);
+    else {
+      await new Promise(resolve => setImmediate(resolve));
+      assert.equal(reads, 1, 'disabling capture does not wake the background again');
+    }
     initial.resolve(initialState);
     await new Promise(resolve => setImmediate(resolve));
     assert.equal(content.click({ target: anchor }).prevented, false, change);
@@ -1761,7 +2517,7 @@ test('per-task failures are translated and only successful tasks count as affect
   const result = await h.api.apiBulkTaskAction('pause', ['a', 'b']);
   assert.equal(result.success, false);
   assert.equal(result.affected, 1);
-  assert.match(result.error.message, /a: .*errTask405/);
+  assert.equal(result.error.message, 'errWithCode:errTask405|405');
 });
 
 test('missing per-task responses are unconfirmed, not failures', async () => {
@@ -1793,8 +2549,7 @@ test('one reply can carry all three outcomes, and unreadable entries are unconfi
   assert.equal(result.affected, 2); // 'e' too: DSM sends numbers as strings
   assert.deepEqual(plain(result.failed).map(item => item.id), ['b']);
   assert.deepEqual(plain(result.unconfirmed), ['c', 'd']);
-  assert.match(result.error.message, /b: .*errTask405/);
-  assert.match(result.error.message, /taskActionUnconfirmed:2/);
+  assert.equal(result.error.message, 'errWithCode:errTask405|405\ntaskActionUnconfirmed:2');
 });
 
 test('a refused call blames the call, not the individual tasks', async () => {
@@ -2036,7 +2791,9 @@ test('changing NAS logs out the old endpoint and discards the old session and to
 
 test('option saves retain connection and device token', async () => {
   const h = await background(success, { local: { deviceToken: 'old-token' } });
-  await h.send({ action: 'settingsUpdated', options: { host: 'wrong.example', deviceToken: 'wrong', notifyOnAdded: false } });
+  const invalid = await h.send({ action: 'settingsUpdated', options: { host: 'wrong.example', deviceToken: 'wrong', notifyOnAdded: false } });
+  assert.equal(invalid.ok, false, 'unknown or privileged option fields reject the whole write');
+  await h.send({ action: 'settingsUpdated', options: { notifyOnAdded: false } });
   assert.equal(h.data.local.host, 'old-nas.example');
   assert.equal(h.data.local.deviceToken, 'old-token');
   assert.equal(h.data.local.notifyOnAdded, false);
@@ -2220,7 +2977,7 @@ test('popup saves changed connection through the background before testing it', 
   assert.ok(login.url.startsWith('https://new-nas.example:5001/'));
   // It carries the session id of the NAS being left, so it must not be talked
   // into travelling anywhere else either.
-  assert.equal(logout.redirect, 'error');
+  assert.equal(logout.redirect, 'manual');
   assert.equal(h.data.local.username, 'new-user');
   assert.equal(h.data.session.sid, 'new-sid');
 });
@@ -2386,7 +3143,8 @@ test('task actions only run against the connection their list came from', async 
     for (const connection of [stale, undefined]) {
       const result = await h.send({ ...message, connection });
       assert.equal(result.success, false, message.action);
-      assert.equal(result.connectionChanged, true, message.action);
+      if (connection === undefined) assert.equal(result.error.message, 'extensionError', message.action);
+      else assert.equal(result.connectionChanged, true, message.action);
     }
   }
   assert.equal(h.requests.length, 0);
@@ -2624,7 +3382,7 @@ test('a bulk refusal describes each error code once, not once per task', async (
   h.browser.storage.local.get = function (...args) { reads++; return read.apply(this, args); };
   const result = await h.api.apiBulkTaskAction('resume', ids);
   assert.equal(result.failed.length, 100);
-  assert.match(result.error.message, /t99: .*errTask403NoDest/);
+  assert.equal(result.error.message, 'errWithCode:errTask403NoDest|403');
   // One for the session's settings, one to phrase the 403 — not one per task.
   assert.ok(reads <= 2, `${reads} settings reads`);
 });
@@ -2869,12 +3627,12 @@ test('a link the NAS took despite an unanswered create counts as added, not as f
     if (method === 'create') throw new TypeError('no answer');
     if (method === 'list') {
       return response({ success: true, data: { tasks: [
-        { id: 'a', status: 'downloading', additional: { detail: { uri: link } } },
+        { id: 'a', status: 'downloading', additional: { detail: { uri: link, destination: 'downloads' } } },
       ] } });
     }
     return success();
   });
-  const result = await h.api.addDownloadTasksBulk([link], '');
+  const result = await h.api.addDownloadTasksBulk([link], '', { destination: 'downloads' });
   assert.equal(result.success, true);
   assert.equal(result.added, 1);
   assert.equal(result.failed, 0);
@@ -3024,11 +3782,11 @@ test('links from an earlier batch are checked too when more than 50 are added', 
     }
     if (method === 'list') {
       return response({ success: true, data: { tasks: firstBatch.map((uri, i) => (
-        { id: `t${i}`, status: 'downloading', additional: { detail: { uri } } })) } });
+        { id: `t${i}`, status: 'downloading', additional: { detail: { uri, destination: 'downloads' } } })) } });
     }
     return success();
   });
-  const result = await h.api.addDownloadTasksBulk(urls, '');
+  const result = await h.api.addDownloadTasksBulk(urls, '', { destination: 'downloads' });
   assert.equal(result.success, true);
   assert.equal(result.added, 51);
   assert.equal(result.failed, 0);
@@ -3044,12 +3802,12 @@ test('a link the NAS lists only a moment later still counts as added', async () 
     if (method === 'list') {
       // Download Station is still working through the create we gave up on.
       return response(++lists < 3 ? { success: true, data: { tasks: [] } } : { success: true, data: { tasks: [
-        { id: 'a', status: 'downloading', additional: { detail: { uri: link } } },
+        { id: 'a', status: 'downloading', additional: { detail: { uri: link, destination: 'downloads' } } },
       ] } });
     }
     return success();
   });
-  const result = await h.api.addDownloadTasksBulk([link], '');
+  const result = await h.api.addDownloadTasksBulk([link], '', { destination: 'downloads' });
   assert.equal(result.success, true);
   assert.equal(result.added, 1);
   assert.equal(lists, 3);
@@ -3063,11 +3821,12 @@ test('a context-menu link the NAS took despite an unanswered create is reported 
     if (method === 'create') throw new TypeError('no answer');
     if (method === 'list') {
       return response({ success: true, data: { tasks: [
-        { id: 'a', status: 'downloading', additional: { detail: { uri: link } } },
+        { id: 'a', status: 'downloading', additional: { detail: { uri: link, destination: 'downloads' } } },
       ] } });
     }
     return success();
   });
+  await h.browser.storage.local.set({ defaultDestination: 'downloads' });
   const result = await h.evaluate(`addDownloadTask('${link}')`);
   assert.equal(result.success, true);
   assert.equal(result.deliveryUnknown, false);
@@ -3212,7 +3971,7 @@ test('no request to the NAS may follow a redirect', async () => {
   // 307 and 308 keep the method and the body, so following one would hand the
   // password, the code or the session id to whatever answered.
   for (const request of h.requests) {
-    assert.equal(request.redirect, 'error', `${request.url} was allowed to follow redirects`);
+    assert.equal(request.redirect, 'manual', `${request.url} was allowed to follow redirects`);
   }
 });
 
@@ -4074,6 +4833,8 @@ test('a retry whose new task got no answer does not call it a failure', async ()
     // a bare success leaves it unconfirmed, and then nothing is added at all.
     if (method === 'delete') return response({ success: true, data: [{ id: 'a', error: 0 }] });
     if (method === 'create') { creates++; throw new TypeError('Connection reset'); }
+    // Nor can the NAS be asked afterwards what became of it.
+    if (method === 'list') throw new TypeError('Connection reset');
     return success();
   });
 
@@ -5743,11 +6504,11 @@ test('a retry that is refused by the certificate says so as well', async () => {
   const uri = 'https://download.example/a';
   let h;
   h = await background(async (url, options) => {
-    // The delete goes through; the replacement meets the certificate.
+    // The delete goes through; the replacement and the look for it meet the certificate.
     if (options.body?.get('method') === 'delete') {
       return response({ success: true, data: [{ id: 'dbid_1', error: 0 }] });
     }
-    if (options.body?.get('method') === 'create') {
+    if (['create', 'list'].includes(options.body?.get('method'))) {
       h.webRequest.onErrorOccurred.emit({ error: CERT_PROSE, type: 'xmlhttprequest', tabId: -1, url,
         originUrl: h.browser.runtime.getURL('_generated_background_page.html') });
       throw new TypeError('NetworkError when attempting to fetch resource.');
@@ -6241,7 +7002,7 @@ test('the Settings tab shows the version from the manifest', () => {
 test('release files parse, manifest assets exist and locale keys stay in sync', () => {
   for (const file of ['actions.js', 'background.js', 'content.js', 'popup/popup.js']) new vm.Script(read(file));
   const manifest = JSON.parse(read('manifest.json'));
-  assert.equal(manifest.version, '1.1.6');
+  assert.equal(manifest.version, '1.1.7');
   for (const file of [...manifest.background.scripts, ...manifest.content_scripts.flatMap(s => s.js),
     manifest.action.default_popup, ...Object.values(manifest.icons)]) assert.ok(fs.existsSync(path.join(root, file)), file);
   // The default policy for Manifest V3 rewrites http requests to https, which
@@ -6323,26 +7084,21 @@ test('a finishing reset preserves a newer sign-in prompt and newly entered popup
   assert.equal(p.evaluate('activeFilter'), 'failed');
 });
 
-test('connection writes disable both magnet permission controls until the previous NAS signs out', async () => {
+test('connection writes disable both magnet permission controls until the background has stored them', async () => {
   for (const operation of ['save', 'signOut', 'reset']) {
-    const releaseLogout = deferred();
-    let loggingOut = false;
+    const release = deferred();
     const h = await background(async (_, options) => {
-      if (options.body?.get('method') === 'logout') {
-        loggingOut = true;
-        await releaseLogout.promise;
-      }
       if (options.body?.get('method') === 'login') return response({ success: true, data: { sid: 'new-sid' } });
       return success();
     }, { grantedOrigins: ['https://old-nas.example/*'], local: { autoCaptureMagnets: false } });
     const p = popup(h);
     await p.evaluate('loadSettings()');
     p.nodes.get('host').value = 'new-nas.example';
+    h.evaluate('queueSettingsWrite')(() => release.promise);
     const saving = operation === 'save' ? p.nodes.get('btnSaveConnection').listeners.click()
       : p.evaluate(operation === 'signOut' ? 'logoutAccount()' : 'resetAllSettings()');
     assert.equal(p.nodes.get('autoCaptureMagnets').disabled, true, operation);
     assert.equal(p.nodes.get('btnMagnetPermission').disabled, true, operation);
-    await until(() => loggingOut);
     // Disabled native controls cannot activate; the handler also rejects an
     // already queued event rather than opening a prompt behind this slow save.
     p.nodes.get('autoCaptureMagnets').checked = true;
@@ -6352,7 +7108,7 @@ test('connection writes disable both magnet permission controls until the previo
     assert.equal(p.nodes.get('autoCaptureMagnets').checked, false, operation);
     assert.equal(p.window.closed, false, operation);
 
-    releaseLogout.resolve();
+    release.resolve();
     await saving;
     assert.equal(p.nodes.get('autoCaptureMagnets').disabled, false, operation);
     assert.equal(p.nodes.get('btnMagnetPermission').disabled, false, operation);
@@ -6440,15 +7196,8 @@ test('task outcomes also become old when the task generation changes on the same
 
 test('a magnet prompt closes its popup before another extension view finishes saving its NAS connection', async () => {
   for (const grant of [false, true]) {
-    const logout = deferred();
-    let loggingOut = false;
-    const h = await background(async (_, options) => {
-      if (options.body?.get('method') === 'logout') {
-        loggingOut = true;
-        await logout.promise;
-      }
-      return success();
-    }, { grantedOrigins: ['https://old-nas.example/*'], grantRequests: false,
+    const release = deferred();
+    const h = await background(success, { grantedOrigins: ['https://old-nas.example/*'], grantRequests: false,
       local: { autoCaptureMagnets: false } });
     const content = await page(h);
     const link = new content.Element({ href: 'magnet:?xt=urn:btih:abc', protocol: 'magnet:' });
@@ -6456,8 +7205,8 @@ test('a magnet prompt closes its popup before another extension view finishes sa
     await editor.evaluate('loadSettings()');
     await capture.evaluate('loadSettings()');
     editor.nodes.get('host').value = 'new-nas.example';
+    h.evaluate('queueSettingsWrite')(() => release.promise);
     const saving = editor.nodes.get('btnSaveConnection').listeners.click();
-    await until(() => loggingOut);
     const decision = deferred(), request = h.browser.permissions.request;
     h.browser.permissions.request = permissions => {
       const checked = request(permissions);
@@ -6475,7 +7224,7 @@ test('a magnet prompt closes its popup before another extension view finishes sa
     assert.equal(editor.window.closed, false);
     assert.deepEqual(h.tabCalls, []);
     decision.resolve(grant);
-    logout.resolve();
+    release.resolve();
     await saving;
     await until(() => h.data.local.autoCaptureMagnets === true);
     await h.evaluate('settingsWriteQueue');
@@ -7458,7 +8207,7 @@ test('after a lost batch write only positively confirmed IDs leave the unconfirm
   assert.equal(result.deliveryUnknown, true);
   assert.deepEqual(plain(result.failed), []);
   assert.deepEqual(plain(result.unconfirmed), ['b', 'c', 'e']);
-  assert.match(result.error.message, /b: .*errTask400/);
+  assert.match(result.error.message, /errTask400/);
   assert.match(result.error.message, /taskActionUnconfirmed:3/);
 });
 
@@ -7650,7 +8399,7 @@ test('a failed old resume body cannot start a watch or log out the replacement N
         }
         return success();
       });
-      const resuming = h.send({ action, id: 'a', connection: h.connection });
+      const resuming = h.send({ action, ...(action === 'resumeTask' ? { id: 'a' } : {}), connection: h.connection });
       await reading.promise;
       if (changed) {
         await h.send({ action: 'settingsUpdated', connection: { ...defaults, host: 'new-nas.example' } });
@@ -7895,7 +8644,7 @@ test('a destination save retires only its own draft across extension views', asy
       }
       return result;
     };
-    const saving = first.nodes.get('btnSaveDest').listeners.click();
+    const saving = first.nodes.get('btnBrowseDefaultDestination').listeners.click();
     await until(() => held);
     if (later !== null) {
       other.nodes.get('defaultDestination').value = later;
@@ -7970,9 +8719,11 @@ test('reset preserves destination edits made after it started, including in anot
 
 test('destination draft messages accept empty folders but reject foreign views and invalid payloads', async () => {
   const h = await background(success);
-  assert.equal((await h.send({ action: 'destinationDraft', operation: 'write', draft: '' })).ok, true);
+  const written = await h.send({ action: 'destinationDraft', operation: 'write', draft: '' });
+  assert.equal(written.ok, true);
   assert.equal(h.data.session.destDraft, '');
   const revision = h.data.session.destDraftRevision;
+  assert.equal(written.revision, revision, 'the writer can retire exactly its own draft');
   const cases = [
     [{ operation: 'write', draft: 'foreign' }, 'https://page.example/'],
     [{ operation: 'write', draft: 123 }, h.browser.runtime.getURL('popup/popup.html')],
@@ -8057,7 +8808,7 @@ test('partly confirmed adds keep their original watch target during a connection
         }
         const listed = ++lookups === 1 ? urls.slice(0, 1) : urls;
         return response({ success: true, data: { tasks: listed.map((uri, index) => ({
-          id: `task-${index}`, status: 'downloading', additional: { detail: { uri } },
+          id: `task-${index}`, status: 'downloading', additional: { detail: { uri, destination: 'downloads' } },
         })) } });
       }
       return success();
@@ -8072,7 +8823,7 @@ test('partly confirmed adds keep their original watch target during a connection
       }
       return timeout(fn, ms);
     };
-    const adding = h.send({ action: 'addTasksBulk', urls, connection: h.connection });
+    const adding = h.send({ action: 'addTasksBulk', urls, connection: h.connection, destination: 'downloads' });
     await waiting.promise;
     if (changed) {
       await h.send({ action: 'settingsUpdated', connection: { ...defaults, host: 'new-nas.example' } });
@@ -8250,9 +9001,9 @@ test('queued destination saves use the clicked or submitted folder and retain la
       await p.evaluate('saveDestDraft()');
       let prevented = false;
       const destinationSave = submit === 'click'
-        ? p.nodes.get('btnSaveDest').listeners.click()
+        ? p.nodes.get('btnBrowseDefaultDestination').listeners.click()
         : p.nodes.get('defaultDestination').listeners.keydown({ key: 'Enter', preventDefault() { prevented = true; } });
-      assert.equal(p.nodes.get('btnSaveDest').disabled, true);
+      assert.equal(p.nodes.get('btnBrowseDefaultDestination').disabled, true);
       if (submit === 'enter') assert.equal(prevented, true);
       if (later !== null) {
         p.nodes.get('defaultDestination').value = later;
@@ -8260,12 +9011,12 @@ test('queued destination saves use the clicked or submitted folder and retain la
       }
       gate.resolve();
       await Promise.all([connectionSave, destinationSave]);
-      await until(() => !p.nodes.get('btnSaveDest').disabled);
+      await until(() => !p.nodes.get('btnBrowseDefaultDestination').disabled);
       const label = `${submit}/${JSON.stringify(selected)}/${JSON.stringify(later)}`;
       assert.equal(h.data.local.defaultDestination, selected.trim(), label);
       assert.equal(h.data.session.destDraft, later ?? undefined, label);
       assert.equal(p.nodes.get('defaultDestination').value, later ?? selected, label);
-      assert.equal(p.nodes.get('btnSaveDest').classList.contains('pending'),
+      assert.equal(p.nodes.get('btnBrowseDefaultDestination').classList.contains('pending'),
         later !== null && later.trim() !== selected.trim(), label);
       const reopened = popup(h);
       await reopened.evaluate('loadSettings()');
@@ -8290,7 +9041,7 @@ test('each queued destination submission keeps its own value without saving subs
   await until(() => leaving);
   p.nodes.get('defaultDestination').value = 'share/first';
   await p.evaluate('saveDestDraft()');
-  const first = p.nodes.get('btnSaveDest').listeners.click();
+  const first = p.nodes.get('btnBrowseDefaultDestination').listeners.click();
   p.nodes.get('defaultDestination').value = 'share/second';
   await p.evaluate('saveDestDraft()');
   p.nodes.get('defaultDestination').listeners.keydown({ key: 'Enter', preventDefault() {} });
@@ -8299,7 +9050,7 @@ test('each queued destination submission keeps its own value without saving subs
   gate.resolve();
   await Promise.all([connectionSave, first]);
   await p.evaluate('settingsSaves');
-  await until(() => !p.nodes.get('btnSaveDest').disabled);
+  await until(() => !p.nodes.get('btnBrowseDefaultDestination').disabled);
   const folders = h.writes.filter(write => write.area === 'local'
     && Object.hasOwn(write.values, 'defaultDestination')).map(write => write.values.defaultDestination);
   assert.deepEqual(folders, ['share/first', 'share/second']);
@@ -8349,7 +9100,7 @@ test('resume follow-ups retain their original NAS while a partial or unconfirmed
       }
       return snapshot;
     };
-    const resuming = h.send({ action, id: 'a', connection: h.connection });
+    const resuming = h.send({ action, ...(action === 'resumeTask' ? { id: 'a' } : {}), connection: h.connection });
     await describing.promise;
     if (changed) {
       await h.send({ action: 'settingsUpdated', connection: { ...defaults, host: 'new-nas.example' } });

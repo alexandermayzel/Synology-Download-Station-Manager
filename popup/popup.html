@@ -103,21 +103,33 @@
   <section class="panel active" id="panel-add" data-panel="add"
            role="tabpanel" aria-labelledby="tab-add" tabindex="0">
 
-    <details class="section collapsible" id="addLinksSection" open>
-      <summary class="section-head">
+    <section class="section add-links expanded" id="addLinksSection">
+      <button type="button" class="section-head" id="btnToggleAddLinksSection"
+              aria-expanded="true" aria-controls="addLinksBody">
         <span class="section-title" data-i18n="addLinksSection">Links</span>
         <svg class="chev" viewBox="0 0 16 16" fill="none" xmlns="http://www.w3.org/2000/svg">
           <path d="M4 6l4 4 4-4" stroke="currentColor" stroke-width="1.5"
                 stroke-linecap="round" stroke-linejoin="round"/>
         </svg>
-      </summary>
-      <div class="section-body">
+      </button>
+      <div class="section-body" id="addLinksBody">
         <textarea id="bulkLinks" rows="8" data-i18n-placeholder="oneLinkPerLine"
                   placeholder="One link per line…" class="ta linkbox" readonly
                   aria-describedby="addBusyHint linksMessage"></textarea>
         <p id="addBusyHint" class="hint" role="status" data-i18n="addBusyHint" hidden>
           Adding downloads… You can copy the links. Editing is available when adding finishes.
         </p>
+
+        <div class="destination-row" id="addDestinationField" role="group" aria-labelledby="addDestinationLabel">
+          <div class="destination-info">
+            <div class="destination-caption">
+              <span id="addDestinationLabel" class="label" data-i18n="downloadDestination">Destination folder</span>
+              <span id="addDestination" dir="auto"></span>
+            </div>
+            <span id="addDestinationHint" class="hint"></span>
+          </div>
+          <button type="button" id="btnBrowseAddDestination" class="btn-secondary" data-i18n="destinationBrowse" disabled>Browse…</button>
+        </div>
 
         <!-- Belongs to the links above, not in a category of its own: it is
              sent with them and applies only to this one batch. Shown while
@@ -142,7 +154,7 @@
           <button id="btnClearList" class="btn-secondary" data-i18n="clearList" disabled>Clear list</button>
         </div>
       </div>
-    </details>
+    </section>
 
     <details class="section collapsible" id="addFilesSection" open>
       <summary class="section-head">
@@ -384,7 +396,7 @@
         <label for="defaultDestination" class="label" data-i18n="defaultDestination">Default destination (optional)</label>
         <div class="row middle">
           <input type="text" id="defaultDestination" placeholder="downloads" class="ta grow" />
-          <button type="button" id="btnSaveDest" class="btn-sm" data-i18n="save">Save</button>
+          <button type="button" id="btnBrowseDefaultDestination" class="btn-secondary" data-i18n="destinationBrowse">Browse…</button>
         </div>
         <span class="hint" data-i18n="destinationHint">
           Folder name relative to a shared folder, no leading slash (e.g. "downloads",
@@ -393,6 +405,7 @@
           Settings → General).
         </span>
       </div>
+      <p id="downloadsSaveError" class="hint error" role="status" hidden></p>
 
       <div id="magnetPermission" class="conn-problem" role="status" hidden>
         <p id="magnetPermissionTitle" class="conn-problem-title" data-i18n="magnetPermissionTitle">Magnet capture inactive</p>
@@ -435,6 +448,7 @@
         </svg>
       </summary>
       <div class="section-body">
+      <p id="notificationsSaveError" class="hint error" role="status" hidden></p>
       <div class="field">
         <label class="checkline">
           <input type="checkbox" id="notificationsEnabled" class="toggle-input" />
@@ -480,6 +494,7 @@
         </svg>
       </summary>
       <div class="section-body">
+      <p id="taskOptionsSaveError" class="hint error" role="status" hidden></p>
       <div class="field">
         <label for="refreshInterval" class="label" data-i18n="taskRefreshInterval">Background task refresh interval</label>
         <select id="refreshInterval" class="ta" style="width:150px">
@@ -549,6 +564,7 @@
         </svg>
       </summary>
       <div class="section-body">
+      <p id="optionsSaveError" class="hint error" role="status" hidden></p>
       <div class="field">
         <label class="checkline">
           <input type="checkbox" id="keepaliveEnabled" class="toggle-input" />
@@ -623,6 +639,45 @@
     <div class="failure" data-field="failure" hidden></div>
   </div>
 </template>
+<dialog id="archiveDialog" class="folder-dialog" aria-labelledby="archiveDialogTitle">
+  <h2 id="archiveDialogTitle" class="section-title" data-i18n="extractAgain">Extract again</h2>
+  <p id="archiveDialogName" class="folder-path" dir="auto"></p>
+  <div class="field">
+    <label for="archiveDialogPassword" class="label" data-i18n="archivePasswordField">Archive password</label>
+    <input type="password" id="archiveDialogPassword" class="ta" autocomplete="off" aria-describedby="archiveDialogHint" />
+  </div>
+  <p id="archiveDialogHint" class="hint" data-i18n="extractHint">
+    The NAS extracts the archive it already has into a subfolder of the destination folder.
+    Nothing is downloaded again, and the archive stays. The task is then shown as finished here;
+    DSM itself still lists it as failed.
+  </p>
+  <div class="row middle folder-dialog-actions">
+    <button type="button" id="btnArchiveCancel" class="btn-secondary" data-i18n="destinationCancel">Cancel</button>
+    <button type="button" id="btnArchiveExtract" class="btn-primary grow" data-i18n="extractNow">Extract</button>
+  </div>
+</dialog>
+<dialog id="folderDialog" class="folder-dialog" aria-labelledby="folderDialogTitle">
+  <h2 id="folderDialogTitle" class="section-title" data-i18n="destinationChooseFolder">Choose destination folder</h2>
+  <div class="row middle folder-defaults">
+    <button type="button" id="btnFolderDefault" class="btn-sm" data-i18n="destinationUseDefault">Use saved default</button>
+    <button type="button" id="btnFolderNasDefault" class="btn-sm" data-i18n="destinationUseNasDefault">Use NAS default</button>
+  </div>
+  <div class="row middle">
+    <button type="button" id="btnFolderShares" class="btn-sm" data-i18n="destinationShares">Shared folders</button>
+    <button type="button" id="btnFolderUp" class="btn-sm" data-i18n="destinationUp" disabled>Up one level</button>
+  </div>
+  <p id="folderPath" class="folder-path" dir="auto"></p>
+  <p id="folderStatus" class="hint" role="status"></p>
+  <div id="folderList" class="folder-list" aria-busy="false"></div>
+  <div class="field">
+    <label for="folderManualPath" class="label" data-i18n="downloadDestination">Destination folder</label>
+    <input type="text" id="folderManualPath" class="ta" placeholder="downloads/films" />
+  </div>
+  <div class="row middle folder-dialog-actions">
+    <button type="button" id="btnFolderCancel" class="btn-secondary" data-i18n="destinationCancel">Cancel</button>
+    <button type="button" id="btnFolderSelect" class="btn-primary grow" data-i18n="destinationSelect" disabled>Use this folder</button>
+  </div>
+</dialog>
 <script src="../actions.js"></script>
 <script src="popup.js"></script>
 </body>

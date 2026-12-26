@@ -286,9 +286,6 @@ summary::-webkit-details-marker{display:none}
 }
 .btn-sm:hover{background:var(--accent);color:var(--accent-ink)}
 .btn-sm:disabled{cursor:not-allowed;opacity:.5}
-/* Something has been typed that isn't stored yet — makes the pending save
-   visible instead of leaving it to be remembered. */
-.btn-sm.pending{background:var(--accent);color:var(--accent-ink);font-weight:600}
 
 /* Same height as the tab buttons — padding and font size match .tab. */
 .btn-primary{
@@ -375,6 +372,26 @@ summary::-webkit-details-marker{display:none}
 .section.grow{display:flex;flex-direction:column;flex:1 1 auto;min-height:0}
 .section.grow > .section-body{flex:1 1 auto;min-height:0}
 
+/* A direct flex chain lets the link field use the remaining panel height,
+   including in Firefox 142 where native details content cannot be styled. */
+#addLinksSection{display:flex;flex-direction:column;flex:0 0 auto}
+#addLinksSection.expanded{flex-grow:1}
+#addLinksSection > .section-head{width:100%;border:0;text-align:left;font:inherit;color:inherit}
+#addLinksSection:not(.expanded) > .section-head{border-radius:7px}
+#addLinksSection.expanded > .section-head{border-bottom:1px solid var(--section-border)}
+#addLinksSection.expanded > .section-head .chev{transform:rotate(180deg)}
+#addLinksSection > .section-body{flex:1 0 auto}
+#addFilesSection,#bulkStatus{flex-shrink:0}
+#bulkLinks{flex:1 0 128px;height:auto;min-height:128px}
+.destination-row{display:flex;align-items:center;gap:12px;min-width:0}
+.destination-info{display:flex;flex-direction:column;gap:3px;flex:1;min-width:0}
+.destination-caption{display:flex;align-items:baseline;gap:10px;min-width:0}
+.destination-caption .label{font-size:12px;font-weight:700;color:var(--text);flex:none}
+#addDestination{min-width:0;overflow-wrap:anywhere;user-select:text}
+#btnBrowseAddDestination,#btnBrowseDefaultDestination{flex:none}
+/* Reserve space for Browse, Save and Saved so editing does not move the field. */
+#btnBrowseDefaultDestination{min-width:116px}
+
 /* Action buttons living inside a collapsible header. */
 .head-actions{display:flex;align-items:center;gap:2px}
 .head-btn{
@@ -450,25 +467,28 @@ summary::-webkit-details-marker{display:none}
 }
 #otpCode{font-variant-numeric:tabular-nums;letter-spacing:.15em}
 select.ta{cursor:pointer}
-/* The link box takes the height the Add tab has left over.
-   Worked out in CSS rather than measured at runtime, because a flex chain
-   cannot reach into a <details> — Firefox renders its body in an internal
-   slot — and runtime measurement is what caused the layout to oscillate
-   before. The subtrahend is everything else on the tab: header, tabs and shell
-   padding, this section's own frame and buttons, the Files section, and the
-   gap between them.
-   It is rounded up by about ten pixels on purpose. Guessing low costs a
-   scrollbar on a tab that should not need one; guessing high costs a sliver of
-   unused space at the bottom, which is by far the cheaper mistake. The
-   min-height keeps the box usable if the window is shorter than the popup
-   asked for. */
-.linkbox{
-  height:calc(100vh - 356px);
-  min-height:96px;
+/* A native dialog keeps keyboard focus in the folder picker and supports Escape. */
+.folder-dialog{
+  width:calc(100% - 24px);max-width:440px;max-height:calc(100% - 24px);
+  padding:14px;border:1px solid var(--field-border);border-radius:8px;
+  background:var(--surface);color:var(--text);overflow:auto;
 }
-/* The archive password field appears above the buttons and takes its own
-   95px, so the box gives exactly that back. */
-.linkbox.with-password{height:calc(100vh - 451px)}
+.folder-dialog::backdrop{background:rgba(0,0,0,.5)}
+.folder-dialog h2{margin:0 0 12px}
+.folder-path{overflow-wrap:anywhere;margin:10px 0;font-size:12px}
+.folder-list{
+  display:flex;flex-direction:column;gap:4px;max-height:260px;overflow:auto;
+  margin:8px 0;scrollbar-color:var(--scroll-thumb) var(--recess);scrollbar-width:thin;
+}
+.folder-entry{
+  display:block;width:100%;text-align:start;border:1px solid var(--border);
+  border-radius:5px;padding:8px;background:var(--bg);overflow-wrap:anywhere;
+  cursor:pointer;font-size:13px;
+}
+.folder-entry:hover{background:var(--surface-2)}
+.folder-dialog-actions{margin-top:12px;flex-wrap:wrap}
+#archiveDialogHint{margin-top:8px}
+.folder-defaults{flex-wrap:wrap;margin-bottom:12px}
 
 /* No resize handle: the height follows from the tab, so a handle would only
    fight it. */

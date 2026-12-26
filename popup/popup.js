@@ -13,16 +13,22 @@
 /** Localized string by key, with optional $1/$2 substitutions. */
 const msg = (key, ...subs) => browser.i18n.getMessage(key, subs) || key;
 
+/**
+ * The language these texts actually came from, not the one the browser runs in.
+ * With no translation for, say, Italian, the page shows English while lang="it"
+ * had the screen reader pronounce it as Italian. Each messages.json names its
+ * own tag; the fallback is for a build that forgot to.
+ */
+function textLanguage() {
+  const tag = msg('htmlLang');
+  return tag === 'htmlLang' ? browser.i18n.getUILanguage() : tag;
+}
+
 function applyStaticLocalization() {
   // The markup ships as lang="en", but the text that goes into it is whatever
   // the browser asked for. Left unchanged, a screen reader reads German and
   // Russian with English pronunciation rules.
-  // The language these texts actually came from, not the one the browser runs
-  // in. With no translation for, say, Italian, the page shows English while
-  // lang="it" had the screen reader pronounce it as Italian. Each messages.json
-  // names its own tag; the fallback is for a build that forgot to.
-  const tag = msg('htmlLang');
-  document.documentElement.lang = tag === 'htmlLang' ? browser.i18n.getUILanguage() : tag;
+  document.documentElement.lang = textLanguage();
 
   // Templates too — see localizeTree in actions.js. Doing it once here means
   // every card cloned later is already translated.
@@ -76,7 +82,6 @@ const magnetPermissionTitleEl = $('magnetPermissionTitle');
 const magnetPermissionMessageEl = $('magnetPermissionMessage');
 const btnMagnetPermission = $('btnMagnetPermission');
 const credentialsEl  = $('credentialsSection');
-const btnSaveDest    = $('btnSaveDest');
 const btnLogout      = $('btnLogout');
 const btnResetAll    = $('btnResetAll');
 const resetAllBar    = $('resetAllConfirm');
@@ -114,6 +119,15 @@ const btnOrderReset  = $('btnOrderReset');
 const perPageEl      = $('tasksPerPage');
 const taskStatusEl   = $('taskStatus');
 const linksMessageEl = $('linksMessage');
+const addDestinationEl = $('addDestination');
+const folderManualPathEl = $('folderManualPath');
+const btnBrowseAddDestination = $('btnBrowseAddDestination');
+const btnBrowseDefaultDestination = $('btnBrowseDefaultDestination');
+const folderDialog = $('folderDialog');
+const folderListEl = $('folderList');
+const folderStatusEl = $('folderStatus');
+const btnFolderSelect = $('btnFolderSelect');
+const btnFolderUp = $('btnFolderUp');
 
 // ---------------------------------------------------------------------------
 // Task status buckets
@@ -241,6 +255,7 @@ function applySettingsToForm() {
   syncNotifySubOptions();
   syncHomeButtons();
   syncDestSaveState();
+  syncStoredDestinationProblem();
   syncProtocolWarning();
 }
 
@@ -333,7 +348,9 @@ async function resetAllSettings() {
     await queueSettingsSave(async () => {
       const { revision: draftRevision } = await storedDraft;
       const { revision: destDraftRevision } = await storedDestination;
-      await persistSettingsUpdate({ reset: true, options: DEFAULTS, draftRevision, destDraftRevision });
+      const options = Object.fromEntries(Object.entries(DEFAULTS)
+        .filter(([key]) => !CONNECTION_KEYS.includes(key)));
+      await persistSettingsUpdate({ reset: true, options, draftRevision, destDraftRevision });
       clearMagnetSaveFailure();
       const keptFields = newerConnectionDraft(previousDraft) ? CONN_FIELDS() : null;
       const keptDestination = destEl.value !== previousDestination ? destEl.value : null;
@@ -459,7 +476,7 @@ function saveConnDraft() {
 /**
  * The destination keeps a draft of its own. Clicking away from the field is
  * often the very click that closes the popup, so it needs one — but it has its
- * own save button. Sharing the connection's draft, saving the connection threw
+ * own explicit save action. Sharing the connection's draft, saving the connection threw
  * away a folder that was typed and not yet saved.
  */
 function saveDestDraft() {
@@ -496,7 +513,7 @@ async function loadConnDraft() {
   const { connDraft, destDraft } = await browser.storage.session.get({ connDraft: null, destDraft: null });
   if (destDraft !== null) destEl.value = destDraft;
   // A restored destination may differ from what is stored, which is exactly
-  // what the save button's highlight is there to say.
+  // when the action beside the field switches from Browse to Save.
   syncDestSaveState();
 
   if (!connDraft) return;
@@ -542,8 +559,46 @@ function clearDestDraft(saved = null, snapshot = readDestDraftRevision()) {
   return snapshot.then(({ revision }) => destinationDraftRequest({ operation: 'clear', revision }));
 }
 
+/**
+ * Take an address apart that was pasted as a whole, as copied from the browser
+ * or a router's list: "https://nas.local:5001/", "192.168.1.2:5001".
+ *
+ * Null where there is nothing to divide, or no usable address in it — the text
+ * then stays as it is and saving says what is wrong with it.
+ */
+function splitNasAddress(value) {
+  const text = String(value).trim();
+  const complete = /^https?:\/\//i.test(text);
+  // Host and port, or host and path. A bare IPv6 address is neither.
+  if (!complete && !/^(?:\[[^\]]+\]|[^:/]+)(?::\d+(?:\/|$)|\/)/.test(text)) return null;
+  let url;
+  try { url = new URL(complete ? text : `${protocolEl.value}://${text}`); } catch { return null; }
+  if (!url.hostname || url.username || url.password) return null;
+  const protocol = url.protocol.slice(0, -1);
+  // URL drops the scheme's own port, written out or not. A complete address
+  // without one means exactly that; a bare host name says nothing about it.
+  const standard = complete || /:\d+(?:\/|$)/.test(text);
+  const port = url.port || (!standard ? portEl.value : protocol === 'https' ? '443' : '80');
+  return { protocol, host: url.hostname, port };
+}
+
+function spreadPastedAddress() {
+  const parts = splitNasAddress(hostEl.value);
+  if (!parts || (parts.host === hostEl.value.trim() && parts.port === portEl.value)) return;
+  protocolEl.value = parts.protocol;
+  hostEl.value = parts.host;
+  portEl.value = parts.port;
+  for (const el of [hostEl, portEl]) el.classList.remove('invalid');
+  syncProtocolWarning();
+}
+
+// Not while it is being typed: "nas.local:5" would be divided one digit into
+// the port, and the rest of it would land in the host field.
+hostEl.addEventListener('change', () => { spreadPastedAddress(); saveConnDraft(); });
+
 for (const el of [hostEl, portEl, usernameEl, passwordEl]) {
-  el.addEventListener('input', () => {
+  el.addEventListener('input', (event) => {
+    if (el === hostEl && ['insertFromPaste', 'insertFromDrop'].includes(event?.inputType)) spreadPastedAddress();
     saveConnDraft();
     // The certificate hint follows the address as it is typed — see
     // syncProtocolWarning. Switching to a name has to take it away again.
@@ -906,21 +961,45 @@ function isIpLiteral(host) {
   return /^\d{1,3}(\.\d{1,3}){3}$/.test(h) || h.includes(':');
 }
 
+/** DSM's own ports. One left standing beside the other protocol never works. */
+const DSM_PORTS = Object.freeze({ http: '5000', https: '5001' });
+
 protocolEl.addEventListener('change', () => {
+  const other = protocolEl.value === 'http' ? 'https' : 'http';
+  if (portEl.value.trim() === DSM_PORTS[other]) portEl.value = DSM_PORTS[protocolEl.value];
   saveConnDraft();
   syncProtocolWarning();
 });
 
-/**
- * Highlight the destination's save button while the field differs from what
- * is stored, so an unsaved edit is visible rather than something you have to
- * remember. It also saves on blur, but the button is the obvious way.
- */
+let destinationFeedbackTimer = null;
+
+/** One action beside the path: save manual edits, otherwise browse folders. */
 function syncDestSaveState() {
-  btnSaveDest.classList.toggle('pending', destEl.value.trim() !== settings.defaultDestination);
+  clearTimeout(destinationFeedbackTimer);
+  destinationFeedbackTimer = null;
+  const pending = destEl.value.trim() !== settings.defaultDestination;
+  btnBrowseDefaultDestination.classList.toggle('pending', pending);
+  btnBrowseDefaultDestination.setAttribute('data-i18n', pending ? 'save' : 'destinationBrowse');
+  btnBrowseDefaultDestination.textContent = msg(pending ? 'save' : 'destinationBrowse');
 }
 
 destEl.addEventListener('input', () => { syncDestSaveState(); saveDestDraft(); });
+
+/**
+ * Point at a stored folder no download can use. Saving refuses one now, but
+ * versions up to 1.1.6 stored whatever was typed, and those are still there.
+ */
+function syncStoredDestinationProblem() {
+  const el = $('downloadsSaveError');
+  const text = msg('defaultDestinationInvalid');
+  if (normalizeDestinationPath(settings.defaultDestination) === null) {
+    el.textContent = text;
+    el.hidden = false;
+  } else if (el.textContent === text) {
+    el.hidden = true;
+    el.textContent = '';
+  }
+}
 
 /**
  * Grey out the three per-kind switches while the master one is off. They keep
@@ -940,9 +1019,6 @@ function syncArchiveField() {
   const on = extractEl.checked;
   archivePwField.hidden = !on;
   if (!on) unzipPassEl.value = '';
-  // The password field takes room from the link box rather than from the
-  // bottom of the tab, so the box knows to be shorter while it is there.
-  bulkLinksEl.classList.toggle('with-password', on);
 }
 
 // There used to be a syncExtractHint() here, asking the NAS through
@@ -979,7 +1055,13 @@ function saveFilterState() {
  * stored password and mark the field as missing, without anyone pressing save.
  */
 async function saveSettings(options = {}) {
-  const { feedbackOn = null } = options;
+  const { feedbackOn = null, sourceControl = null } = options;
+  const errorEl = settingsErrorElement(options);
+  const feedbackRevision = (settingsErrorRevisions.get(errorEl) ?? 0) + 1;
+  settingsErrorRevisions.set(errorEl, feedbackRevision);
+  const sourceRevision = sourceControl ? (settingControlRevisions.get(sourceControl) ?? 0) + 1 : 0;
+  if (sourceControl) settingControlRevisions.set(sourceControl, sourceRevision);
+  errorEl.hidden = true;
   // Held for the whole save, not just the 1.5 seconds the confirmation shows.
   // "Save and test connection" runs a login afterwards that can take a minute
   // against a sleeping NAS, and the button used to come back to life halfway
@@ -988,11 +1070,56 @@ async function saveSettings(options = {}) {
   try {
     await commitSettings(options);
   } catch (err) {
-    connMessageEl.textContent = err.message;
-    connMessageEl.hidden = false;
+    if (settingsErrorRevisions.get(errorEl) === feedbackRevision) {
+      errorEl.textContent = msg('settingsSaveFailed', err.message || msg('extensionError'));
+      errorEl.hidden = false;
+    }
+    if (sourceControl) await restoreFailedOption(sourceControl, sourceRevision);
   } finally {
     if (feedbackOn) feedbackOn.disabled = false;
   }
+}
+
+const settingsErrorRevisions = new WeakMap();
+const settingControlRevisions = new WeakMap();
+const OPTION_CONTROLS = new Map([
+  [keepaliveEl, ['keepaliveEnabled', 'checked']],
+  [notifyEl, ['notificationsEnabled', 'checked']],
+  [notifyAddedEl, ['notifyOnAdded', 'checked']],
+  [notifyFailedEl, ['notifyOnFailed', 'checked']],
+  [notifyDoneEl, ['notifyOnFinished', 'checked']],
+  [extractEl, ['extractArchives', 'checked']],
+  [refreshIntEl, ['refreshInterval', 'value']],
+  [sortByEl, ['sortBy', 'value']],
+  [sortDirEl, ['sortDir', 'value']],
+  [perPageEl, ['tasksPerPage', 'value']],
+]);
+
+function settingsErrorElement({ commitConn, commitDest, sourceControl } = {}) {
+  if (commitConn) return connMessageEl;
+  if (commitDest || sourceControl === extractEl) return $('downloadsSaveError');
+  if ([notifyEl, notifyAddedEl, notifyFailedEl, notifyDoneEl].includes(sourceControl)) {
+    return $('notificationsSaveError');
+  }
+  if (sourceControl === keepaliveEl) return $('optionsSaveError');
+  return $('taskOptionsSaveError');
+}
+
+/** Restore a refused automatic option without overwriting a later user edit. */
+async function restoreFailedOption(control, revision) {
+  let stored;
+  try { stored = await browser.storage.local.get(DEFAULTS); } catch { stored = settings; }
+  if (settingControlRevisions.get(control) !== revision) return;
+  if (control === orderListEl) renderStatusOrder(stored.statusOrder);
+  else {
+    const option = OPTION_CONTROLS.get(control);
+    if (!option) return;
+    const [key, property] = option;
+    control[property] = property === 'checked' ? stored[key] : String(stored[key]);
+  }
+  syncNotifySubOptions();
+  syncArchiveField();
+  syncSortControls();
 }
 
 /**
@@ -1004,22 +1131,35 @@ const LAYOUT_KEYS = Object.freeze(['sortBy', 'sortDir', 'statusOrder', 'tasksPer
 async function commitSettings({
   forceTest = false, feedbackOn = null, commitDest = false, commitConn = false,
   permissionRequest = null, permissionAttemptId = null, connectionToSave = null,
-  otpAttempt = null,
+  otpAttempt = null, destinationSelection = null,
 } = {}) {
   if (commitConn) connectionSaveRevision++;
   // Save the folder chosen by this click or Enter press, even when a previous
   // connection save keeps the queue waiting. Later typing remains a draft.
-  const savedDest = commitDest ? destEl.value : null;
+  const savedDest = commitDest ? (destinationSelection?.path ?? destEl.value) : null;
+  // Refused here, with the field still showing what was typed. Stored as it
+  // was, the path looked saved and every later add was turned down over it.
+  if (commitDest && normalizeDestinationPath(savedDest.trim()) === null) {
+    throw new Error(msg('folderInvalidPath'));
+  }
   const storedDraft = commitConn ? readConnDraftRevision() : null;
-  const storedDestination = commitDest ? readDestDraftRevision() : null;
+  const storedDestination = commitDest ? (destinationSelection?.draft ?? readDestDraftRevision()) : null;
   const {
     credentialsChanged, perPageBefore, layoutChanged, savedConn,
   } = await queueSettingsSave(async () => {
+    if (destinationSelection) {
+      await storedDestination;
+      const owner = destinationSelection.owner;
+      if (folderBrowser !== owner || owner.connection !== connectionKey(settings)) {
+        throw new Error(msg('connectionFailed'));
+      }
+    }
     const base = settings;
     // The drafts as they stand at this instant, before anything is awaited.
     // Checked again when they are dropped, so typing that happened while this
     // save was still waiting on the NAS is not thrown away with them.
     const savedConn = commitConn ? (connectionToSave ?? CONN_FIELDS()) : null;
+    if (savedConn && !validNasHost(savedConn.host)) throw new Error(msg('hostInvalid'));
 
     // A device token belongs to one NAS and one account — if either changes,
     // the background has to throw it away. Only ever true on a deliberate save.
@@ -1064,7 +1204,11 @@ async function commitSettings({
     // while — and again after it, in case a refresh slipped in meanwhile. The
     // archive password goes with it: it was typed for the account being
     // replaced, and the next download would have carried it to the new one.
+    // The folder belongs to the NAS and the account, so it outlives a corrected
+    // password: the links waiting beside it are still meant for that folder.
+    if (connectionKey(base) !== connectionKey(nextSettings)) resetAddDestination();
     if (credentialsChanged) {
+      closeFolderBrowser();
       // Changed credentials supersede the pending code check, including password-only edits.
       otpPendingFor = null;
       newestConnectAnswered = ++connectSeq;
@@ -1079,6 +1223,7 @@ async function commitSettings({
     await persistSettingsUpdate({
       connection: commitConn ? connectionSettings(nextSettings) : undefined,
       options: changedOptions,
+      destinationConnection: destinationSelection?.owner.connection,
     });
     if (commitConn) {
       const { connectionVersion } = await browser.storage.session.get({ connectionVersion: 0 });
@@ -1090,6 +1235,7 @@ async function commitSettings({
     settings = {
       ...settings, ...changedOptions, ...(commitConn ? connectionSettings(nextSettings) : {}),
     };
+    syncAddDestination();
     return {
       credentialsChanged,
       perPageBefore: base.tasksPerPage,
@@ -1163,10 +1309,27 @@ async function commitSettings({
  */
 function showSavedFeedback(button) {
   if (!button) return;
-  const original = button.textContent;
+  if (button === btnBrowseDefaultDestination) {
+    // A newer edit takes precedence over this confirmation, including after
+    // the timer expires. Never restore an earlier Browse label over Save.
+    syncDestSaveState();
+    if (destEl.value.trim() !== settings.defaultDestination) return;
+    button.textContent = msg('saved');
+    destinationFeedbackTimer = setTimeout(syncDestSaveState, 1500);
+    return;
+  }
+  const previous = savedFeedback.get(button);
+  clearTimeout(previous?.timer);
+  const original = previous?.original ?? button.textContent;
   button.textContent = msg('saved');
-  setTimeout(() => { button.textContent = original; }, 1500);
+  const timer = setTimeout(() => {
+    button.textContent = original;
+    savedFeedback.delete(button);
+  }, 1500);
+  savedFeedback.set(button, { original, timer });
 }
+
+const savedFeedback = new WeakMap();
 
 // ---------------------------------------------------------------------------
 // Collapsible sections
@@ -1181,7 +1344,20 @@ function showSavedFeedback(button) {
  * it. Reaching for a password manager closes the popup, which made that the
  * one place where forgetting hurt most.
  */
-const REMEMBERED_SECTIONS = '.section.collapsible, .credentials';
+const REMEMBERED_SECTIONS = '.section.collapsible, .credentials, #addLinksSection';
+let linksSectionOpen = true;
+
+function setAddLinksOpen(open) {
+  linksSectionOpen = !!open;
+  $('addLinksSection').classList.toggle('expanded', linksSectionOpen);
+  $('addLinksBody').hidden = !linksSectionOpen;
+  $('btnToggleAddLinksSection').setAttribute('aria-expanded', String(linksSectionOpen));
+}
+
+$('btnToggleAddLinksSection').addEventListener('click', () => {
+  setAddLinksOpen(!linksSectionOpen);
+  return saveSectionStates();
+});
 
 /**
  * Every section starts open; only what the user actually folds away is
@@ -1192,16 +1368,19 @@ async function loadSectionStates() {
   const { sectionStates } = await browser.storage.local.get({ sectionStates: {} });
   for (const section of document.querySelectorAll(REMEMBERED_SECTIONS)) {
     const stored = sectionStates[section.id];
-    if (stored !== undefined) section.open = stored;
+    if (stored !== undefined) {
+      if (section.id === 'addLinksSection') setAddLinksOpen(stored);
+      else section.open = stored;
+    }
   }
 }
 
 function saveSectionStates() {
   const sectionStates = {};
   for (const section of document.querySelectorAll(REMEMBERED_SECTIONS)) {
-    sectionStates[section.id] = section.open;
+    sectionStates[section.id] = section.id === 'addLinksSection' ? linksSectionOpen : section.open;
   }
-  browser.storage.local.set({ sectionStates });
+  return browser.storage.local.set({ sectionStates });
 }
 
 for (const section of document.querySelectorAll(REMEMBERED_SECTIONS)) {
@@ -1249,6 +1428,17 @@ function readPort(value = portEl.value) {
   return port >= 1 && port <= 65535 ? port : null;
 }
 
+/** Accept a bare hostname or IPv4/IPv6 address, never an embedded URL or port. */
+function validNasHost(value) {
+  const host = String(value).trim();
+  if (!host || /[\s\/?#@\\]/.test(host)) return false;
+  try {
+    const url = new URL(buildConnectionUrl('https', host, 5001));
+    return !!url.hostname && url.port === '5001' && url.pathname === '/'
+      && !url.username && !url.password;
+  } catch { return false; }
+}
+
 /** Are the fields filled in right now? The question the save button asks. */
 function connFieldsFilled() {
   return REQUIRED_FIELDS.every(el => el.value.trim() !== '');
@@ -1278,7 +1468,7 @@ function promptForSetup() {
   if (missingNames.length) {
     // Intl.ListFormat joins them the way the language does it — "host and
     // password", "Host und Passwort" — rather than with a comma everywhere.
-    const list = new Intl.ListFormat(browser.i18n.getUILanguage(), {
+    const list = new Intl.ListFormat(textLanguage(), {
       style: 'long', type: 'conjunction',
     }).format(missingNames);
     connMessageEl.textContent = missingNames.length === 1
@@ -1381,14 +1571,18 @@ orderListEl.addEventListener('click', (e) => {
   if (btn.dataset.move === 'up') item.previousElementSibling?.before(item);
   else                           item.nextElementSibling?.after(item);
   renumberStatusOrder();
-  saveSettings();
+  // Moving an element takes the focus off it, which left anyone using the
+  // keyboard to find the row again after every single step. At either end the
+  // arrow just pressed is disabled, so the other one takes over.
+  (btn.disabled ? item.querySelector('.ord-btn:not(:disabled)') : btn)?.focus();
+  saveSettings({ sourceControl: orderListEl });
 });
 
 btnOrderReset.addEventListener('click', () => {
   // Drawn, not written into `settings` first: a save sends only what differs
   // from `settings`, so an order already put there would never be stored.
   renderStatusOrder(DEFAULT_STATUS_ORDER);
-  saveSettings();
+  saveSettings({ sourceControl: orderListEl });
 });
 
 // ---- Drag and drop ----
@@ -1432,7 +1626,7 @@ orderListEl.addEventListener('drop', (e) => {
     if (e.clientY > box.top + box.height / 2) over.after(draggedItem);
     else                                      over.before(draggedItem);
     renumberStatusOrder();
-    saveSettings();
+    saveSettings({ sourceControl: orderListEl });
   }
 });
 
@@ -1510,10 +1704,6 @@ function showOtpPrompt(show, wrong = false) {
 }
 
 /**
- * Run a connection attempt, optionally carrying a freshly typed code.
- * Returns true once connected.
- */
-/**
  * The pending code check and its connection, or null while none is.
  *
  * Every sign-in that carries a code passes through one gate, because there are
@@ -1554,8 +1744,13 @@ let connectSeq = 0;
 let newestConnectAnswered = 0;
 let testButtonsOwner = null;
 
-/** Cancel work and codes owned by the connection this view has just left. */
-function invalidateConnectionView() {
+/**
+ * Cancel work and codes owned by the connection this view has just left. The
+ * folder chosen for the pending links stays while NAS and account do.
+ */
+function invalidateConnectionView({ sameAccount = false } = {}) {
+  if (!sameAccount) resetAddDestination();
+  closeFolderBrowser();
   ++permissionAttempt;
   newestConnectAnswered = ++connectSeq;
   otpPendingFor = null;
@@ -1589,7 +1784,7 @@ async function syncStoredConnection() {
       // An unsaved edit is a draft, not an outdated copy of another view's save.
       if (fields[key].value === String(previous[key])) fields[key].value = String(settings[key]);
     }
-    invalidateConnectionView();
+    invalidateConnectionView({ sameAccount: connectionKey(previous) === connectionKey(settings) });
     syncProtocolWarning();
     return true;
   });
@@ -1616,6 +1811,10 @@ function outdatedConnect(seq, { recorded = false } = {}) {
   return false;
 }
 
+/**
+ * Run a connection attempt, optionally carrying a freshly typed code.
+ * Returns true once connected.
+ */
 async function attemptConnect(otpCode, { deliberate = false, binding = connectionTestBinding(),
   owner = null } = {}) {
   // Nothing signs in to a NAS while a code for that same NAS is being checked:
@@ -1930,20 +2129,20 @@ const STATUS_LABEL_KEY = {
 };
 
 /**
- * Readable reason for a failed task. The API reports it as a snake_case token
- * in status_extra (Appendix B of the Web API guide); each one has its own
- * detail_* message. Unknown tokens fall through to the raw value rather than
- * being swallowed.
+ * Readable reason for a failed task. Each token has its own detail_* message.
+ * Unknown ones fall through to the raw value rather than being swallowed.
  */
 function failureReason(task) {
-  const detail = task.status_extra?.error_detail || task.status_extra?.err_detail;
+  const detail = failureDetail(task);
   if (!detail) return null;
   return browser.i18n.getMessage(`detail_${detail}`) || detail;
 }
 
-function badgeLabel(status) {
-  const key = STATUS_LABEL_KEY[status?.toLowerCase()];
-  return key ? msg(key) : (status ?? '—');
+/** Called "Failed", a missed extraction read as if the file had never arrived. */
+function badgeLabel(task) {
+  if (onlyExtractionFailed(task)) return msg('statusExtractFailed');
+  const key = STATUS_LABEL_KEY[task.status?.toLowerCase()];
+  return key ? msg(key) : (task.status ?? '—');
 }
 
 function badgeClass(status) {
@@ -1961,8 +2160,10 @@ function badgeClass(status) {
 
 function formatSpeed(bps) {
   bps = nonNegativeNumber(bps);
-  if (bps >= 1024 * 1024) return `${(bps / (1024 * 1024)).toFixed(1)} MB/s`;
-  if (bps >= 1024)        return `${(bps / 1024).toFixed(1)} KB/s`;
+  const inUnits = value => value.toLocaleString(textLanguage(),
+    { minimumFractionDigits: 1, maximumFractionDigits: 1, useGrouping: false });
+  if (bps >= 1024 * 1024) return `${inUnits(bps / (1024 * 1024))} MB/s`;
+  if (bps >= 1024)        return `${inUnits(bps / 1024)} KB/s`;
   if (bps > 0)            return `${bps} B/s`;
   return null;
 }
@@ -1982,9 +2183,12 @@ function calcProgress(task) {
   const total      = nonNegativeNumber(task.size);
   const downloaded = nonNegativeNumber(task.additional?.transfer?.size_downloaded);
   if (total === 0) return 0;
-  return Math.min(100, Math.round((downloaded / total) * 100));
+  // Down, not to the nearest: a large file stood at "100%" long before it was.
+  return Math.min(100, Math.floor((downloaded / total) * 100));
 }
 
+/** The tasks as the NAS reported them, and as the cards show them. */
+let listedTasks = [];
 let cachedTasks = [];
 /**
  * Which connection the tasks on screen came from, as the background named it.
@@ -2301,6 +2505,41 @@ filtersEl.addEventListener('click', (e) => {
  * the whole unchanged list again for the ten cards it then showed.
  */
 let preparedTasks = { source: null, key: '', sorted: [] };
+const pendingTaskActions = new Set();
+const taskActionKey = (connection, id) => JSON.stringify([connection, id]);
+
+/**
+ * Archives the background is having unpacked — see extractArchive there. DSM's
+ * task list knows nothing about it and goes on calling these tasks failed.
+ */
+let extractions = {};
+/** Those done with. The background's lists say so themselves; this is for the one on screen. */
+let extractedTasks = null;
+const beingExtracted = (id) => extractions[id]?.connection === tasksConnection;
+
+function withExtractions(tasks) {
+  return showExtracted(tasks, extractedTasks, tasksConnection).map(task => (beingExtracted(task.id)
+    ? { ...task, status: 'extracting', status_extra: { unzip_progress: extractions[task.id].progress } }
+    : task));
+}
+
+function applyExtractions(value) {
+  const ended = Object.keys(extractions).some(id => beingExtracted(id) && !(id in (value ?? {})));
+  extractions = value ?? {};
+  if (listedTasks.length === 0) return;
+  renderTasks(listedTasks);
+  // Unpacked, the task is finished; otherwise it is back to what it was.
+  if (ended) refreshTasks({ queue: true });
+}
+
+const taskLocked = (id) => beingExtracted(id)
+  || pendingTaskActions.has(taskActionKey(tasksConnection, id));
+
+function syncPendingTaskControls() {
+  for (const button of taskListEl.querySelectorAll('[data-action][data-task-id]')) {
+    button.disabled = taskLocked(button.dataset.taskId);
+  }
+}
 
 function prepareTasks() {
   const key = JSON.stringify([activeFilter, settings.sortBy, settings.sortDir, settings.statusOrder]);
@@ -2315,7 +2554,8 @@ function prepareTasks() {
 
 function renderTasks(tasks) {
   if (tasks) {
-    cachedTasks = tasks;
+    listedTasks = tasks;
+    cachedTasks = withExtractions(tasks);
     // The counts depend on the tasks alone, not on filter, sort or page.
     updateFilterCounts(cachedTasks);
   }
@@ -2342,6 +2582,8 @@ function renderTasks(tasks) {
 
   for (const task of visible) {
     const card = taskCardTpl.content.firstElementChild.cloneNode(true);
+    const pending = taskLocked(task.id);
+    card.setAttribute('aria-busy', String(pending));
 
     const name = task.title || task.id || '—';
     const nameEl = card.querySelector('[data-field="name"]');
@@ -2353,7 +2595,7 @@ function renderTasks(tasks) {
     const badge = badgeClass(task.status);
     const badgeEl = card.querySelector('[data-field="badge"]');
     badgeEl.className = `badge ${badge}`;
-    badgeEl.textContent = badgeLabel(task.status);
+    badgeEl.textContent = badgeLabel(task);
 
     const pct    = calcProgress(task);
     const isDone = badge === 'badge-finished';
@@ -2368,26 +2610,37 @@ function renderTasks(tasks) {
     // The same lists the background's "Pause all" and "Resume all" work from —
     // see actions.js. Kept separately here, a task waiting on a file host was
     // swept up by the bulk action but never offered a button of its own.
-    const canPause  = canPauseTask(s);
+    const canPause  = canPauseTask(s) && !beingExtracted(task.id);
     const canResume = canResumeTask(s);
 
     if (canPause) {
       const btn = card.querySelector('[data-field="pauseBtn"]');
       btn.hidden = false;
       btn.dataset.taskId = task.id;
+      btn.disabled = pending;
     }
     if (canResume) {
       const btn = card.querySelector('[data-field="resumeBtn"]');
       btn.hidden = false;
       btn.dataset.taskId = task.id;
+      btn.disabled = pending;
     }
     if (bucket === 'failed') {
+      const btn = card.querySelector('[data-field="retryBtn"]');
       // Retrying re-queues the original URI, so it has to travel with the button.
       const uri = task.additional?.detail?.uri;
-      if (uri) {
-        const btn = card.querySelector('[data-field="retryBtn"]');
+      const extractAgain = canExtractAgain(task);
+      if (uri || extractAgain) {
         btn.hidden = false;
         btn.dataset.taskId = task.id;
+        btn.disabled = pending;
+      }
+      if (extractAgain) {
+        // The archive is on the NAS already. Downloaded again it would only lie
+        // there twice.
+        btn.dataset.action = ACTIONS.EXTRACT_ARCHIVE;
+        btn.title = msg('extractAgain');
+      } else if (uri) {
         btn.dataset.uri = uri;
         // And its folder, so the new task lands where the old one was.
         btn.dataset.destination = task.additional?.detail?.destination ?? '';
@@ -2399,6 +2652,7 @@ function renderTasks(tasks) {
     const removeBtn = card.querySelector('[data-field="removeBtn"]');
     removeBtn.hidden = false;
     removeBtn.dataset.taskId = task.id;
+    removeBtn.disabled = pending;
 
     // Transfer rates sit next to the name; a failure reason gets its own line.
     const dl = formatSpeed(task.additional?.transfer?.speed_download ?? 0);
@@ -2466,6 +2720,9 @@ let refreshFailures = 0;
 function forgetTasks() {
   tasksGeneration++;
   tasksConnection = null;
+  // So does the archive someone is typing a password for.
+  closeArchiveDialog();
+  lastArchivePassword = '';
   // An already visible failure still belongs to the list being left behind.
   // Keep its reason, including uncertainty, but identify its original NAS.
   renderTaskActionProblem();
@@ -2627,6 +2884,264 @@ function refreshFailed(why, ownsStatus = true) {
 // Bulk add
 // ---------------------------------------------------------------------------
 
+// Folder choices belong to a pending list and its NAS, independently of the
+// saved default. Each browse has an owner so a late reply cannot replace a
+// newer folder, or expose the previous NAS's folders after switching accounts.
+let addDestinationRevision = 0;
+let addDestinationWrite = Promise.resolve({ revision: 0 });
+let storedAddDestinationRevision = 0;
+let pendingAddDestinationWrites = 0;
+let addDestinationChoice = { mode: 'default', path: '' };
+let folderBrowser = null;
+let folderRequest = 0;
+let folderManualRevision = 0;
+const folderRequestPrefix = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+
+/**
+ * This view's line to the background, or null once Firefox has cut it.
+ *
+ * It ends whenever the idle background is suspended, long before the popup
+ * closes. Not picked up again on the spot, which would keep waking the
+ * background for nothing, but by whatever needs it next: closing the popup
+ * cancels a folder listing through it, and opening it wakes the background.
+ */
+let backgroundPort = null;
+
+function connectToBackground() {
+  if (backgroundPort) return;
+  const port = browser.runtime.connect({ name: `popup:${folderRequestPrefix}` });
+  backgroundPort = port;
+  port.onDisconnect.addListener(() => { if (backgroundPort === port) backgroundPort = null; });
+}
+
+function cancelFolderRequest() {
+  if (!folderBrowser?.requestId) return;
+  const { requestId, connection } = folderBrowser;
+  folderBrowser.requestId = null;
+  browser.runtime.sendMessage({ action: ACTIONS.CANCEL_FOLDER_REQUEST, requestId, connection }).catch(() => {});
+}
+
+function syncAddDestination() {
+  const path = addDestinationChoice.mode === 'custom' ? addDestinationChoice.path
+    : addDestinationChoice.mode === 'nas' ? '' : settings.defaultDestination;
+  addDestinationEl.textContent = path || msg('destinationNasDefault');
+  addDestinationEl.title = addDestinationEl.textContent;
+  $('addDestinationHint').textContent = addDestinationChoice.mode === 'default'
+    ? msg('destinationSavedDefaultCaption')
+    : msg('destinationForThisAdd');
+  $('addDestinationHint').title = $('addDestinationHint').textContent;
+}
+
+function resetAddDestination() {
+  ++addDestinationRevision;
+  addDestinationChoice = { mode: 'default', path: '' };
+  syncAddDestination();
+}
+
+async function addDestinationDraftRequest(request) {
+  const result = await browser.runtime.sendMessage({ action: ACTIONS.ADD_DESTINATION_DRAFT, ...request });
+  if (!result?.ok) throw new Error(errText(result?.error, 'extensionError'));
+  return result;
+}
+
+function saveAddDestination(draft = {
+  ...addDestinationChoice, connection: connectionKey(settings),
+}) {
+  ++addDestinationRevision;
+  ++pendingAddDestinationWrites;
+  const write = addDestinationDraftRequest({ operation: 'write', draft }).then(result => {
+    storedAddDestinationRevision = Math.max(storedAddDestinationRevision, result.revision);
+    return result;
+  }).finally(() => { --pendingAddDestinationWrites; });
+  addDestinationWrite = write;
+  write.catch(error => setBulkStatus(error.message, true));
+  return write;
+}
+
+function clearAddDestinationDraft() {
+  return addDestinationWrite.then(({ revision }) =>
+    addDestinationDraftRequest({ operation: 'clear', revision }));
+}
+
+function closeFolderBrowser() {
+  cancelFolderRequest();
+  ++folderRequest;
+  folderBrowser = null;
+  if (folderDialog.open) folderDialog.close();
+}
+
+async function openFolderBrowser(target) {
+  if (target === 'add' && btnBrowseAddDestination.disabled) return;
+  // A connection save already in progress decides which NAS is shown.
+  await settingsSaves;
+  if (!isConfigured()) {
+    promptForSetup();
+    showMessage(msg('setupRequired'), true);
+    return;
+  }
+  if (target === 'add' && btnBrowseAddDestination.disabled) return;
+  closeFolderBrowser();
+  const owner = folderBrowser = { target, connection: connectionKey(settings), path: '' };
+  $('btnFolderDefault').hidden = target !== 'add';
+  const savedPath = target === 'default' ? destEl.value
+    : addDestinationChoice.mode === 'custom' ? addDestinationChoice.path
+    : addDestinationChoice.mode === 'nas' ? '' : settings.defaultDestination;
+  const relative = savedPath.replace(/^\/+|\/+$/g, '');
+  const initialPath = normalizeDestinationPath(relative) ? `/${relative}` : '';
+  folderManualPathEl.value = relative;
+  folderDialog.showModal();
+  const loaded = await loadFolders(initialPath);
+  // Only when File Station refused this folder. A refused password or a NAS
+  // that is not answering would meet the second listing just the same, and
+  // each click then cost two of the sign-ins DSM counts before it blocks.
+  if (loaded === 'refused' && folderBrowser === owner && owner.path === initialPath) {
+    const manualPath = folderManualPathEl.value;
+    const manualRevision = folderManualRevision;
+    const rootLoaded = await loadFolders('');
+    if (rootLoaded === undefined || folderBrowser !== owner || owner.path !== '') return;
+    // Keep the original path available for manual selection if File Station
+    // access is unavailable, even when navigation falls back to the shares.
+    if (folderManualRevision === manualRevision) folderManualPathEl.value = manualPath;
+    syncFolderSelection();
+    if (rootLoaded === true) folderStatusEl.textContent = msg('folderStartUnavailable');
+  }
+}
+
+/**
+ * List one folder. Answers true once it is on screen, 'refused' when File
+ * Station turned down this folder, false for any other failure and undefined
+ * when something newer has taken over.
+ */
+async function loadFolders(path) {
+  const owner = folderBrowser;
+  if (!owner) return;
+  cancelFolderRequest();
+  const request = ++folderRequest;
+  const requestId = `${folderRequestPrefix}-${request}`;
+  owner.requestId = requestId;
+  const current = () => folderBrowser === owner && request === folderRequest
+    && owner.connection === connectionKey(settings);
+  owner.path = path;
+  folderManualPathEl.value = path.replace(/^\/+/, '');
+  folderListEl.replaceChildren();
+  folderListEl.setAttribute('aria-busy', 'true');
+  $('folderPath').textContent = path || msg('destinationShares');
+  folderStatusEl.textContent = msg('destinationLoading');
+  folderStatusEl.classList.remove('error');
+  btnFolderSelect.disabled = true;
+  btnFolderUp.disabled = !path;
+  try {
+    connectToBackground();
+    const result = await browser.runtime.sendMessage({
+      action: ACTIONS.LIST_FOLDERS, path, connection: owner.connection, requestId,
+    });
+    if (!current()) return;
+    if (!result?.success) {
+      throw Object.assign(new Error(errText(result?.error, 'folderBrowseUnavailable')),
+        { folderRefused: result?.folderRefused === true });
+    }
+    for (const folder of result.folders) {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = 'folder-entry';
+      button.textContent = folder.name;
+      button.setAttribute('dir', 'auto');
+      button.addEventListener('click', () => {
+        if (folderBrowser === owner) return loadFolders(folder.path);
+      });
+      folderListEl.appendChild(button);
+    }
+    folderStatusEl.textContent = result.folders.length ? ''
+      : msg(path ? 'destinationEmpty' : 'folderNoneWritable');
+    return true;
+  } catch (error) {
+    if (!current()) return;
+    folderStatusEl.textContent = error.message || msg('folderBrowseUnavailable');
+    folderStatusEl.classList.add('error');
+    return error.folderRefused ? 'refused' : false;
+  } finally {
+    if (current()) {
+      owner.requestId = null;
+      folderListEl.setAttribute('aria-busy', 'false');
+      syncFolderSelection();
+    }
+  }
+}
+
+function syncFolderSelection() {
+  btnFolderSelect.disabled = !!folderBrowser?.saving || !folderManualPathEl.value.trim();
+  $('btnFolderNasDefault').disabled = !!folderBrowser?.saving;
+}
+
+folderManualPathEl.addEventListener('input', () => {
+  folderManualRevision++;
+  syncFolderSelection();
+});
+folderManualPathEl.addEventListener('keydown', event => {
+  if (event.key === 'Enter' && !btnFolderSelect.disabled) {
+    event.preventDefault();
+    return applyFolderChoice('custom');
+  }
+});
+
+btnBrowseAddDestination.addEventListener('click', () => openFolderBrowser('add'));
+btnBrowseDefaultDestination.addEventListener('click', () => {
+  if (destEl.value.trim() !== settings.defaultDestination) {
+    return saveSettings({ feedbackOn: btnBrowseDefaultDestination, commitDest: true });
+  }
+  return openFolderBrowser('default');
+});
+$('btnFolderShares').addEventListener('click', () => loadFolders(''));
+btnFolderUp.addEventListener('click', () => {
+  if (folderBrowser) loadFolders(folderBrowser.path.slice(0, folderBrowser.path.lastIndexOf('/')));
+});
+$('btnFolderCancel').addEventListener('click', closeFolderBrowser);
+folderDialog.addEventListener('cancel', event => {
+  event.preventDefault();
+  closeFolderBrowser();
+});
+async function applyFolderChoice(mode) {
+  const owner = folderBrowser;
+  if (!owner || owner.saving || owner.connection !== connectionKey(settings)) return;
+  const path = mode === 'custom' ? normalizeDestinationPath(folderManualPathEl.value) : '';
+  if (mode === 'custom' && !path) {
+    folderStatusEl.textContent = msg('folderInvalidPath');
+    folderStatusEl.classList.add('error');
+    folderManualPathEl.focus();
+    return;
+  }
+  try {
+    if (owner.target === 'add') {
+      if (btnBrowseAddDestination.disabled) return;
+      addDestinationChoice = { mode, path };
+      syncAddDestination();
+      await saveAddDestination();
+    } else {
+      // Selecting a folder is already an explicit choice. Save it directly,
+      // keeping its exact draft revision so newer edits in another view survive.
+      owner.saving = true;
+      syncFolderSelection();
+      destEl.value = path;
+      syncDestSaveState();
+      const draft = saveDestDraft();
+      draft.catch(() => {});
+      await commitSettings({ commitDest: true,
+        destinationSelection: { path, draft, owner } });
+    }
+    if (folderBrowser === owner) closeFolderBrowser();
+  } catch (error) {
+    if (folderBrowser !== owner) return;
+    folderStatusEl.textContent = error.message || msg('extensionError');
+    folderStatusEl.classList.add('error');
+  } finally {
+    owner.saving = false;
+    if (folderBrowser === owner) syncFolderSelection();
+  }
+}
+btnFolderSelect.addEventListener('click', () => applyFolderChoice('custom'));
+$('btnFolderDefault').addEventListener('click', () => applyFolderChoice('default'));
+$('btnFolderNasDefault').addEventListener('click', () => applyFolderChoice('nas'));
+
 // The popup is torn down every time it closes, so the pending list is kept in
 // storage. That way links can be collected across several visits and only get
 // cleared once they've actually been sent — or when the user empties the list.
@@ -2642,8 +3157,21 @@ function saveDraft() {
 }
 
 async function loadDraft() {
-  const { bulkDraft } = await browser.storage.session.get({ bulkDraft: '' });
+  const revision = addDestinationRevision;
+  const { bulkDraft, addDestinationDraft, addDestinationDraftRevision } = await browser.storage.session.get({
+    bulkDraft: '', addDestinationDraft: null, addDestinationDraftRevision: 0,
+  });
   bulkLinksEl.value = bulkDraft;
+  if (revision !== addDestinationRevision) return;
+  resetAddDestination();
+  storedAddDestinationRevision = addDestinationDraftRevision;
+  addDestinationWrite = Promise.resolve({ revision: addDestinationDraftRevision });
+  if (addDestinationDraft?.connection === connectionKey(settings)
+      && ['default', 'nas', 'custom'].includes(addDestinationDraft.mode)
+      && typeof addDestinationDraft.path === 'string') {
+    addDestinationChoice = { mode: addDestinationDraft.mode, path: addDestinationDraft.path };
+    syncAddDestination();
+  }
 }
 
 /**
@@ -2655,7 +3183,8 @@ async function loadDraft() {
  */
 function clearDraft() {
   bulkLinksEl.value = '';
-  return browser.storage.session.remove('bulkDraft');
+  resetAddDestination();
+  return Promise.all([browser.storage.session.remove('bulkDraft'), clearAddDestinationDraft()]);
 }
 
 /**
@@ -2733,6 +3262,8 @@ function syncAddControls() {
   btnAddBulk.disabled = busy;
   btnClearList.disabled = busy;
   bulkLinksEl.readOnly = busy;
+  btnBrowseAddDestination.disabled = busy;
+  if (busy && folderBrowser?.target === 'add') closeFolderBrowser();
   bulkLinksEl.setAttribute('aria-busy', String(busy));
   $('addBusyHint').hidden = !busy;
   btnAddBulk.textContent = busy ? msg('addingInProgress') : msg('addAll');
@@ -2776,6 +3307,10 @@ async function applyAddOutcome(result, currentVersion = null) {
     setBulkStatus(msg('linksAdded', String(added)));
     clearLinksFailed();
     bulkLinksEl.value = '';
+    if ((!result.connection || result.connection === connectionKey(settings))
+        && pendingAddDestinationWrites === 0
+        && (result.addDestinationDraftRevision === undefined
+          || result.addDestinationDraftRevision === storedAddDestinationRevision)) resetAddDestination();
   } else if (failed.length) {
     // Keep only what did not get through. Pressing the button again then
     // retries exactly those instead of adding the accepted ones twice.
@@ -2978,14 +3513,27 @@ async function resumeAfterKeptFailure() {
 }
 
 browser.storage.onChanged.addListener((changes, area) => {
+  if (area === 'local' && 'defaultDestination' in changes) {
+    const edited = destEl.value.trim() !== settings.defaultDestination;
+    settings.defaultDestination = changes.defaultDestination.newValue ?? '';
+    if (!edited) destEl.value = settings.defaultDestination;
+    syncAddDestination();
+    syncDestSaveState();
+    syncStoredDestinationProblem();
+  }
   if (area === 'local' && 'autoCaptureMagnets' in changes) {
     clearMagnetSaveFailure();
     syncStoredMagnetPreference().catch(() => {});
   }
   if (area === 'local' && CONNECTION_KEYS.some(key => key in changes)) {
+    // Invalidate a selection immediately: synchronizing the form can wait
+    // behind the very folder save that must not reach the replacement NAS.
+    closeFolderBrowser();
     syncStoredConnection().catch(() => {});
   }
+  if (area === 'local' && 'extractedTasks' in changes) extractedTasks = changes.extractedTasks.newValue ?? null;
   if (area !== 'session') return;
+  if ('extractions' in changes) applyExtractions(changes.extractions.newValue);
   if ('magnetPreferenceError' in changes) syncMagnetAccess().catch(() => {});
   if ('connectionVersion' in changes) {
     latestConnectionVersion = Math.max(latestConnectionVersion ?? 0, changes.connectionVersion.newValue ?? 0);
@@ -3049,8 +3597,15 @@ async function sendAdd(status, prepare) {
     // A save that was already under way decides where this goes.
     await settingsSaves;
     const connection = connectionKey(settings);
-    const result = await browser.runtime.sendMessage({ ...await prepare(), connection });
-    if (result.setupRequired) {
+    const message = { ...await prepare(), connection };
+    const result = await browser.runtime.sendMessage(message).catch(() => null);
+    if (!result) {
+      // The background was stopped before it could answer. Waking it is what
+      // makes it say how far the add had got — see reportInterruptedAdd.
+      setBulkStatus(msg('backgroundUnreachable'), true);
+      backgroundPort = null;
+      connectToBackground();
+    } else if (result.setupRequired) {
       setBulkStatus(msg('setupRequired'), true);
       promptForSetup();
     } else if (result.busy) {
@@ -3085,22 +3640,35 @@ async function addBulkLinks() {
     return;
   }
 
-  const urls = bulkLinksEl.value
-    .split('\n')
-    .map(s => s.trim())
-    .filter(s => s.length > 0);
+  const urls = linksInList(bulkLinksEl.value);
 
   if (urls.length === 0) {
     setBulkStatus(msg('noLinksEntered'), true);
     return;
   }
 
+  const sourceConnection = connectionKey(settings);
+  const destination = addDestinationChoice.mode === 'nas' ? ''
+    : addDestinationChoice.mode === 'custom' ? addDestinationChoice.path : undefined;
+  if (addDestinationChoice.mode === 'custom' && !destination.trim()) {
+    setBulkStatus(msg('folderInvalidPath'), true);
+    btnBrowseAddDestination.focus();
+    return;
+  }
+  const savedDestination = saveAddDestination({
+    ...addDestinationChoice,
+    connection: sourceConnection,
+  });
   clearLinksFailed();
   await sendAdd(msg('addingLinks', String(urls.length)), async () => {
+    if (sourceConnection !== connectionKey(settings)) throw new Error(msg('addConnectionChanged'));
+    const { revision: addDestinationDraftRevision } = await savedDestination;
     await browser.storage.session.set({ bulkDraft: bulkLinksEl.value });
     return {
       action: ACTIONS.ADD_TASKS_BULK,
       urls,
+      destination,
+      addDestinationDraftRevision,
       unzipPassword: extractEl.checked ? unzipPassEl.value : '',
     };
   });
@@ -3131,10 +3699,11 @@ btnAddBulk.addEventListener('click', addBulkLinks);
  */
 let taskActionProblem = null;
 
-function clearActionResult() {
+function clearActionResult(notice = '') {
   taskActionProblem = null;
-  taskStatusEl.hidden = true;
-  taskStatusEl.textContent = '';
+  taskStatusEl.classList.toggle('error', false);
+  taskStatusEl.hidden = !notice;
+  taskStatusEl.textContent = notice;
 }
 
 function reportActionResult(result, source = taskActionSource(tasksConnection)) {
@@ -3179,6 +3748,7 @@ function rememberTaskActionProblem(result, source) {
 function renderTaskActionProblem() {
   if (!taskActionProblem) return;
   const { source, reason } = taskActionProblem;
+  taskStatusEl.classList.toggle('error', true);
   taskStatusEl.hidden = false;
   taskStatusEl.textContent = currentTaskAction(source) ? reason
     : msg('taskActionPreviousConnection', source.address, reason);
@@ -3203,7 +3773,7 @@ async function runBulkAction(action, button, connection = tasksConnection) {
     const ok = reportTaskAction(result, source);
     if (!currentTaskAction(source)) return;
     await refreshTasks({ queue: true });
-    if (currentTaskAction(source) && (ok || mayHaveTakenEffect(result))
+    if (currentTaskAction(source) && (ok || mayHaveTakenEffect(result) || result?.affected > 0)
       && action === ACTIONS.RESUME_ALL) startAutoRefresh();
   } catch (err) {
     reportTaskAction({ success: false, error: err.message }, source);
@@ -3266,15 +3836,99 @@ function updateTotalSpeed(tasks) {
 }
 
 // ---------------------------------------------------------------------------
+// Unpacking an archive again, with another password
+// ---------------------------------------------------------------------------
+
+const archiveDialog = $('archiveDialog');
+const archivePasswordEl = $('archiveDialogPassword');
+const btnArchiveCancel = $('btnArchiveCancel');
+const btnArchiveExtract = $('btnArchiveExtract');
+
+/** The archive the dialog is about, or null while it is closed. */
+let archiveJob = null;
+/** For the next archive, which often has the same one. Kept in this view only. */
+let lastArchivePassword = '';
+
+function syncArchiveDialog() {
+  btnArchiveExtract.disabled = !archiveJob
+    || (archiveJob.passwordNeeded && archivePasswordEl.value === '');
+}
+
+function openArchiveDialog(taskId) {
+  const task = cachedTasks.find(item => item.id === taskId);
+  if (!task || taskLocked(taskId)) return;
+  archiveJob = { id: taskId, title: task.title || taskId, source: taskActionSource(tasksConnection),
+    passwordNeeded: failureDetail(task) === 'extract_failed_wrong_password' };
+  $('archiveDialogName').textContent = archiveJob.title;
+  archivePasswordEl.value = lastArchivePassword;
+  syncArchiveDialog();
+  archiveDialog.showModal();
+  archivePasswordEl.focus();
+  archivePasswordEl.select();
+}
+
+function closeArchiveDialog() {
+  archiveJob = null;
+  archivePasswordEl.value = '';
+  if (archiveDialog.open) archiveDialog.close();
+}
+
+/**
+ * The dialog has done its part once the password is confirmed: unpacking may
+ * take minutes, and the card shows how far it is. The outcome goes to the list.
+ */
+async function extractFromDialog() {
+  const job = archiveJob, password = archivePasswordEl.value;
+  if (btnArchiveExtract.disabled || !job) return;
+  closeArchiveDialog();
+  clearActionResult();
+  // On the card at once. The background's own note, with every part of the
+  // archive, replaces this one as soon as it has looked at the list.
+  applyExtractions({ ...extractions, [job.id]: { connection: job.source.connection, progress: 0 } });
+  const result = await browser.runtime.sendMessage({ action: ACTIONS.EXTRACT_ARCHIVE,
+    id: job.id, password, connection: job.source.connection })
+    .catch(() => null) ?? { success: false, deliveryUnknown: true, error: { message: msg('extractUncertain') } };
+  const current = currentTaskAction(job.source);
+  if (current && !result.wrongPassword) lastArchivePassword = password;
+  if (result.success) {
+    if (current) clearActionResult(result.message);
+    return;
+  }
+  // Turned down before the background noted anything, nothing else takes it back.
+  const { [job.id]: _, ...others } = extractions;
+  applyExtractions(others);
+  reportTaskAction({ ...result,
+    error: { message: `${job.title}: ${errText(result.error, 'taskActionFailed')}` } }, job.source);
+}
+
+archivePasswordEl.addEventListener('input', syncArchiveDialog);
+archivePasswordEl.addEventListener('keydown', event => {
+  if (event.key !== 'Enter') return;
+  event.preventDefault();
+  return extractFromDialog();
+});
+btnArchiveExtract.addEventListener('click', extractFromDialog);
+btnArchiveCancel.addEventListener('click', closeArchiveDialog);
+archiveDialog.addEventListener('cancel', event => {
+  event.preventDefault();
+  closeArchiveDialog();
+});
+
+// ---------------------------------------------------------------------------
 // Task action delegation (pause / resume)
 // ---------------------------------------------------------------------------
 
 taskListEl.addEventListener('click', async (e) => {
   const btn = e.target.closest('[data-action]');
-  if (!btn) return;
+  if (!btn || btn.disabled) return;
   const { action, taskId, uri, destination } = btn.dataset;
+  if (action === ACTIONS.EXTRACT_ARCHIVE) { openArchiveDialog(taskId); return; }
   const source = taskActionSource(tasksConnection);
+  const key = taskActionKey(source.connection, taskId);
+  if (pendingTaskActions.has(key)) return;
+  pendingTaskActions.add(key);
   btn.disabled = true;
+  syncPendingTaskControls();
   try {
     const result = await browser.runtime.sendMessage({
       action, id: taskId, uri, destination,
@@ -3293,7 +3947,9 @@ taskListEl.addEventListener('click', async (e) => {
   } catch (err) {
     reportTaskAction({ success: false, error: err.message }, source);
   } finally {
-    // btn may already be replaced by refreshTasks re-render; safe to ignore
+    pendingTaskActions.delete(key);
+    syncPendingTaskControls();
+    // The clicked element may already have been replaced by a refresh.
     btn.disabled = false;
   }
 });
@@ -3310,6 +3966,7 @@ btnSaveConn.addEventListener('click', () => {
     promptForSetup();
     return;
   }
+  spreadPastedAddress();
   // Said out loud rather than quietly ignored: the number on screen would
   // otherwise stay there, looking saved, while the NAS is reached on another.
   if (readPort() === null) {
@@ -3317,6 +3974,13 @@ btnSaveConn.addEventListener('click', () => {
     connMessageEl.textContent = msg('portInvalid');
     connMessageEl.hidden = false;
     portEl.focus();
+    return;
+  }
+  if (!validNasHost(hostEl.value)) {
+    hostEl.classList.add('invalid');
+    connMessageEl.textContent = msg('hostInvalid');
+    connMessageEl.hidden = false;
+    hostEl.focus();
     return;
   }
   const connectionToSave = CONN_FIELDS();
@@ -3335,12 +3999,11 @@ btnSaveConn.addEventListener('click', () => {
     .finally(() => { if (owner && otpPendingFor === owner) otpPendingFor = null; });
 });
 // The destination is the one option that is not applied while you type it:
-// it takes effect on this button or on Enter, and nowhere else.
-btnSaveDest.addEventListener('click', () => saveSettings({ feedbackOn: btnSaveDest, commitDest: true }));
+// manual edits take effect on Save or Enter; selecting a folder saves directly.
 destEl.addEventListener('keydown', (e) => {
   if (e.key !== 'Enter') return;
   e.preventDefault();
-  saveSettings({ feedbackOn: btnSaveDest, commitDest: true });
+  return saveSettings({ feedbackOn: btnBrowseDefaultDestination, commitDest: true });
 });
 btnTest.addEventListener('click', testConnection);
 btnNasPermission.addEventListener('click', allowNasAccess);
@@ -3363,11 +4026,14 @@ btnClear.addEventListener('click', () => runBulkAction(ACTIONS.CLEAR_COMPLETED, 
 for (const el of [keepaliveEl, notifyEl,
                   notifyAddedEl, notifyFailedEl, notifyDoneEl, extractEl,
                   refreshIntEl, sortDirEl, perPageEl]) {
-  el.addEventListener('change', () => saveSettings());
+  el.addEventListener('change', () => saveSettings({ sourceControl: el }));
 }
 // Swap the direction dropdown for the order list as soon as the sort changes,
 // so the control matches the selection before anything is saved.
-sortByEl.addEventListener('change', () => { syncSortControls(); saveSettings(); });
+sortByEl.addEventListener('change', () => {
+  syncSortControls();
+  return saveSettings({ sourceControl: sortByEl });
+});
 
 // ---------------------------------------------------------------------------
 // Tabs
@@ -3405,7 +4071,8 @@ function activateTab(name, { remember = true } = {}) {
   // when you come back. Fetch once immediately rather than showing the old
   // figures until the next tick.
   syncRefreshTimer();
-  if (arriving && name === 'tasks' && refreshWanted) refreshTasks();
+  if (arriving && name === 'tasks' && (popupReady || refreshWanted)
+      && isConfigured() && !codePending) refreshTasks();
 
   // Remembered for as long as the browser is running, so reopening the popup
   // puts you back where you were. storage.session, not local: once Firefox
@@ -3483,7 +4150,7 @@ async function sendWithRetry(action, retries = 3, delayMs = 100) {
 
 // Lets the background know a popup is open, so it doesn't hand the session
 // back while we're still refreshing. The port drops itself when we close.
-browser.runtime.connect({ name: 'popup' });
+connectToBackground();
 
 (async function init() {
   const overlay = document.getElementById('loadingOverlay');
@@ -3493,8 +4160,10 @@ browser.runtime.connect({ name: 'popup' });
 
     // Load all persisted state before touching the UI
     await Promise.all([
-      loadSettings(), loadFilterState(), loadDraft(), loadSectionStates(),
+      loadSettings(), loadFilterState(), loadSectionStates(),
     ]);
+    await loadDraft();
+    applyExtractions((await browser.storage.session.get({ extractions: {} })).extractions);
     // After loadSettings, so unsaved edits win over the last saved values.
     await loadConnDraft();
     // After loadSettings too, because which address a kept failure belongs to
